@@ -98,7 +98,12 @@ public final class Ba002BootRelay extends BroadcastReceiver {
         Context app = context.getApplicationContext() != null
                 ? context.getApplicationContext() : context;
         trackForeground(app);
-        if (!homeIsOurs(app)) startWatch(app);
+        // 无条件启动。原来只在「HOME 不是本应用」时才起，因为 HOME 是自己的话
+        // 重放 HOME 就够了。但小米电视 4A 和创维 8R710 这两台都证明了同一个问题：
+        // 固件会在开机时用 startActivity 把自家桌面顶到前台，那条路绕开了 HOME 意图，
+        // 所以即便本应用是 HOME 也会被盖住。判断留给 onForeignForeground，
+        // 只在「前台确实变回原始桌面」时才动作。
+        startWatch(app);
     }
 
     /** 注册一次即可；进程重启后重新注册。 */
@@ -197,12 +202,42 @@ public final class Ba002BootRelay extends BroadcastReceiver {
         startSelf(context, "watch:" + foreignPackage);
     }
 
-    /** 这个包是不是系统原本的桌面（只有它才值得抢回来）。 */
+    /**
+     * 原始桌面的包名。固件各自的叫法不同，这里按机型列，而不是依赖
+     * {@code original_home} 那条记录 —— 那条记录要求「原始桌面是唯一的 HOME 候选」，
+     * 而这两台机器上本应用自己就是 HOME，条件不成立，记录永远是空的。
+     *
+     * <p>列表只包含厂商桌面本体，不含任何第三方应用：用户在别的应用里时不该被抢。
+     */
+    private static final String[] STOCK_HOMES = {
+            // 小米电视 4A（MiTV4A / matrix / Android 6.0.1）
+            "com.mitv.tvhome",
+            "com.xiaomi.eetv.litehome",
+            // 创维 8R710 / A6F（titanite / Android 13）
+            "com.coocaa.aigc.home",
+            "com.coocaa.tvhome",
+            "com.ccos.tv.homepage",
+            "com.skyworth.tv",
+    };
+
+    /** 这个包是不是厂商桌面（只有它才值得抢回来）。 */
     private static boolean isStockHome(Context context, String pkg) {
-        String tracked = SystemIntegration.trackedHome(context);
-        if (tracked == null || tracked.isEmpty()) return false;
-        ComponentName c = ComponentName.unflattenFromString(tracked);
-        return c != null && c.getPackageName().equals(pkg);
+        if (pkg == null || pkg.isEmpty()) return false;
+        if (pkg.equals(context.getPackageName())) return false;
+        // 先看 original_home 记录（能记下来的固件优先用它）
+        try {
+            String tracked = SystemIntegration.trackedHome(context);
+            if (tracked != null && !tracked.isEmpty()) {
+                ComponentName c = ComponentName.unflattenFromString(tracked);
+                if (c != null && c.getPackageName().equals(pkg)) return true;
+            }
+        } catch (Throwable ignored) {
+            // 记录不可用就走下面的列表
+        }
+        for (String known : STOCK_HOMES) {
+            if (known.equals(pkg)) return true;
+        }
+        return false;
     }
 
     /**
@@ -214,13 +249,33 @@ public final class Ba002BootRelay extends BroadcastReceiver {
      * 多一个候选就记不下 {@code original_home}，整套兼容逻辑随之失效。
      */
     private static void startSelf(Context context, String source) {
+        Intent self = new Intent(Intent.ACTION_MAIN);
+        self.setComponent(new ComponentName(context.getPackageName(),
+                context.getPackageName() + ".MainActivity"));
+        self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+
+        // 先用无障碍服务的 context。Android 10 起后台应用启动 Activity 默认被拦
+        // （Android 13 上 dumpsys 明确写着 default_background_activity_starts_enabled=false），
+        // 而 AccessibilityService 是系统承认的豁免方之一 —— 它在系统眼里代表用户正在交互。
+        // 拿不到服务时才退回 Application context，那条路在 Android 10+ 通常会被静默丢弃。
+        Context launcher = context;
         try {
-            Intent self = new Intent(Intent.ACTION_MAIN);
-            self.setComponent(new ComponentName(context.getPackageName(),
-                    context.getPackageName() + ".MainActivity"));
-            self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            Context service = HomeKeyService.appContext();
+            if (service != null) launcher = service;
+        } catch (Throwable ignored) {
+            // 用原 context
+        }
+        try {
+            launcher.startActivity(self);
+            Log.i(TAG, source + " 已显式启动本应用（context="
+                    + (launcher == context ? "application" : "accessibility") + "）");
+            return;
+        } catch (Throwable e) {
+            Log.w(TAG, source + " 首次启动失败，退回 application context", e);
+        }
+        try {
             context.startActivity(self);
-            Log.i(TAG, source + " 已显式启动本应用");
+            Log.i(TAG, source + " 已显式启动本应用（context=application, retry）");
         } catch (Throwable e) {
             Log.w(TAG, source + " 显式启动失败", e);
         }

@@ -335,7 +335,7 @@ REPO_BRANCH = "ba002"
 #   上游 0.21.4 = 47  →  本分支 471（大于 462，仍是升级）
 #
 # 每次本分支单独发修订版时 +1；上游发新版时归 0 或保留（结果都会变大）。
-RELEASE_REVISION = 9
+RELEASE_REVISION = 12
 VERSION_CODE_SCALE = 10
 FEED_PATH = "docs/updates/"
 

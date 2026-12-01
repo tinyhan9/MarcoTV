@@ -57,6 +57,9 @@ final class Ba002ForegroundWatch {
     /** UsageStats 兜底路径的时间窗；只认刚刚被带到前台的记录。 */
     private static final long RECENT_MS = 2_000L;
 
+    /** 诊断开关：打印每次轮询的结果。排查「检测不到前台变化」时打开。 */
+    private static final boolean DEBUG_POLL = true;
+
     private final Context context;
     private final String ownPackage;
 
@@ -99,6 +102,8 @@ final class Ba002ForegroundWatch {
         if (!running) return;
         try {
             String front = foregroundPackage();
+            if (DEBUG_POLL && front != null && !front.equals(lastReported))
+                Log.i(TAG, "poll -> " + front);
             if (front != null && !front.equals(lastReported)) {
                 lastReported = front;
                 if (!ownPackage.equals(front)) {
@@ -155,6 +160,27 @@ final class Ba002ForegroundWatch {
         if (best == null) return null;
         // 连可见都没有的主进程说明这台机器上没有值得抢的前台，交给兜底路径。
         if (bestImportance > ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) return null;
+
+        // Android 7.0 起这个接口只返回调用者自己的进程。此时 best 必然是本应用，
+        // 而本应用在不在前台从这个结果里读不出来 —— 若照原样返回，调用方会以为
+        // 「前台就是自己」而不触发任何动作，UsageStats 兜底也永远轮不到。
+        // 所以「结果里只有自己」必须当成探测失败，交给下一条路。
+        int applicationCount = 0;
+        String only = null;
+        for (ActivityManager.RunningAppProcessInfo p : processes) {
+            if (p == null || p.processName == null) continue;
+            if (p.processName.indexOf(':') >= 0) continue;
+            applicationCount++;
+            only = p.processName;
+        }
+        if (applicationCount <= 1 && ownPackage.equals(only)) {
+            if (!warnedNoProcesses) {
+                warnedNoProcesses = true;
+                Log.i(TAG, "getRunningAppProcesses 只返回本进程（Android 7+ 的收窄），"
+                        + "改用 UsageStats 判断前台");
+            }
+            return null;
+        }
         return best;
     }
 

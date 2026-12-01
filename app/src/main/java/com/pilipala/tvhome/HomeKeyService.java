@@ -25,6 +25,18 @@ public final class HomeKeyService extends AccessibilityService {
     private boolean nativeHome(){
         return SystemIntegration.prefs(this).getBoolean("home_native_keys",false);
     }
+    /**
+     * 无障碍服务的 context，给 {@link Ba002BootRelay} 用。
+     *
+     * <p>为什么要它：Android 10 起后台应用启动 Activity 默认被拦，而
+     * AccessibilityService 是系统承认的豁免方 —— 它在系统眼里代表用户正在交互。
+     * 拿不到（服务未连接）时返回 null，调用方退回 Application context。
+     */
+    static android.content.Context appContext(){
+        HomeKeyService s = instance;
+        return s == null ? null : s.getApplicationContext();
+    }
+
     static boolean openSystemRecents(){
         return instance!=null&&instance.systemRecents();
     }

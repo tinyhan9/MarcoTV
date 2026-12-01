@@ -297,6 +297,40 @@ final class HomeSetup {
         Diagnostics.event("HOME_NATIVE_RESET_AT_BOOT");
         return true;
     }
+    // An explicit full boot opens a short observation window for an already selected native HOME.
+    // Key this to the actual boot so standby, package updates and service rebinds cannot rearm it.
+    static final long COVER_WINDOW_MS = 60_000L;
+    static void armNativeBootCover(Context c) {
+        SharedPreferences p = prefs(c);
+        if (!unlocked(c) || paused(c) || !p.getBoolean("boot_home", false)
+                || !SystemIntegration.homeIsOurs(c) || !canIdentifyBootAutomatically(c)) return;
+        String round = currentBootRoundKey(c);
+        if (round.equals(p.getString("cover_stop_round", ""))) return;
+        p.edit().putString("cover_round", round)
+                .putLong("cover_start", SystemClock.elapsedRealtime()).apply();
+    }
+
+    static boolean nativeBootCoverActive(Context c) {
+        SharedPreferences p = prefs(c);
+        long start = p.getLong("cover_start", -1);
+        long age = SystemClock.elapsedRealtime() - start;
+        return start >= 0 && age >= 0 && age <= COVER_WINDOW_MS && !paused(c)
+                && p.getBoolean("boot_home", false)
+                && currentBootRoundKey(c).equals(p.getString("cover_round", ""));
+    }
+
+    static void endNativeBootCover(Context c) {
+        SharedPreferences p = prefs(c);
+        // Input or a real foreground app may precede a vendor's delayed BOOT_COMPLETED.
+        long now = SystemClock.elapsedRealtime();
+        long start = p.getLong("cover_start", -1);
+        if (now > 180_000L && (start < 0 || now < start || now - start > COVER_WINDOW_MS)) return;
+        if (!p.getBoolean("boot_home", false)) return;
+        String round = currentBootRoundKey(c);
+        if (round.equals(p.getString("cover_stop_round", ""))) return;
+        p.edit().remove("cover_start").remove("cover_round").putString("cover_stop_round", round).apply();
+    }
+
     static boolean nativeResetPending(Context c) {
         return prefs(c).getBoolean("setup_native_reset_pending", false) && !paused(c);
     }
@@ -311,6 +345,7 @@ final class HomeSetup {
     static boolean markCompatResetIfInterrupted(Context c) {
         SharedPreferences p = prefs(c);
         if (p.getBoolean("setup_compat_reset_pending", false)) return false;
+        if (SystemIntegration.isOwnRebindInProgress(c)) return false;
         if (!HomeSetupPolicy.compatResetAfterStop(unlocked(c), paused(c),
                 p.getBoolean("home_compat", false), p.getBoolean("setup_accessibility_pending", false),
                 p.getBoolean("compat_seen_present", false), p.getBoolean("compat_service_active", false),
@@ -373,6 +408,9 @@ final class HomeSetup {
     static void acceptNative(Context c) {
         SharedPreferences p = prefs(c);
         if (!p.getBoolean("setup_requested", false) || paused(c) || !SystemIntegration.homeIsOurs(c)) return;
+        // Native HOME is resolved to Marco: immediately stop extra Home interception & key filtering.
+        HomeKeyService.syncRuntimeKeyFilter(c);
+        TaskBridgeClient.sync(c);
         // Preserve user-toggled boot_home choice during routine checks once native HOME was already accepted.
         if (p.getBoolean("setup_native_seen", false)) return;
         p.edit().putBoolean("setup_native_seen", true).putBoolean("boot_home", true).apply();
@@ -383,6 +421,7 @@ final class HomeSetup {
         prefs(c).edit().putBoolean("home_compat", true).putBoolean("boot_home", true)
                 .putBoolean("setup_accessibility_pending", true)
                 .remove("setup_accessibility_deferred").commit();
+        HomeKeyService.syncRuntimeKeyFilter(c);
         // While consent is pending, bridge wake recovery must stay off until enabled.
         TaskBridgeClient.sync(c);
     }
@@ -412,9 +451,11 @@ final class HomeSetup {
             p.edit().putBoolean("home_compat", false)
                     .putBoolean("boot_home", !paused(c) && SystemIntegration.homeIsOurs(c)).commit();
         }
+        HomeKeyService.syncRuntimeKeyFilter(c);
         TaskBridgeClient.sync(c);
     }
     static void pause(Context c, String reason) {
+        SystemIntegration.cancelOwnRebind(c);
         cancelPendingShortPress();
         prefs(c).edit().putBoolean("setup_paused", true).putString("setup_pause_reason", reason)
                 .putBoolean("home_compat", false).putBoolean("boot_home", false)
@@ -430,7 +471,8 @@ final class HomeSetup {
                 .remove("setup_compat_reset_pending")
                 .remove("compat_seen_present")
                 .remove("compat_service_active")
-                .remove("standby_wake_return").apply();
+                .remove("standby_wake_return").commit();
+        HomeKeyService.syncRuntimeKeyFilter(c);
         // Never infer that an external change was necessarily the user's action.
         TaskBridgeClient.sync(c);
     }
@@ -474,7 +516,10 @@ final class HomeSetup {
             if (serviceEnabled(c)) clearCompatReset(c);
             return;
         }
-        if (p.getBoolean("home_compat", false) && !p.getBoolean("setup_accessibility_pending", false) && !serviceEnabled(c)) {
+        if (p.getBoolean("home_compat", false)
+                && !p.getBoolean("setup_accessibility_pending", false)
+                && !SystemIntegration.isOwnRebindInProgress(c)
+                && !serviceEnabled(c)) {
             pause(c, "Home 服务不可用，需确认后继续恢复。");
             return;
         }
@@ -1097,15 +1142,19 @@ final class HomeSetup {
         SharedPreferences p = prefs(c);
         boolean nativeHome = SystemIntegration.homeIsOurs(c);
         String current = SystemIntegration.currentHome(c);
+        HomeSetupPolicy.DesktopState state = SystemIntegration.desktopState(c);
         String nativeLine = BuildEdition.RESTRICTED
                 ? "不适用（受限兼容版不含系统默认桌面声明）"
                 : nativeHome
-                        ? "已生效（系统当前解析为 Marco TV）"
+                        ? "已生效（系统当前解析为 Marco TV，已停止额外 Home 拦截）"
                         : "未生效（系统当前解析：" + (current.isEmpty() ? "未指定或原厂桌面" : current) + "）"
                                 + (SystemIntegration.homePreferenceIsOurs(c) ? "；偏好表曾记录 Marco 但实际仍指向其他桌面" : "");
         StringBuilder out = new StringBuilder();
         if (BuildEdition.RESTRICTED) out.append("受限系统兼容版 · 无系统默认桌面入口\n");
-        out.append("原生默认桌面  ·  ").append(nativeLine);
+        out.append("用户选择  ·  ").append(state.userChoiceLabel);
+        out.append("\n当前生效  ·  ").append(state.effectiveModeLabel);
+        out.append("\n降级原因  ·  ").append(state.fallbackReason);
+        out.append("\n原生默认桌面  ·  ").append(nativeLine);
         out.append("\nHome 兼容服务  ·  ").append(serviceStatusLabel(c));
         String tracked = SystemIntegration.trackedHome(c);
         if (SystemIntegration.trackedHomeInvalid(c)) {
@@ -1115,6 +1164,14 @@ final class HomeSetup {
         }
         out.append("\nHome 返回  ·  ").append(homeReturnStatus(c));
         out.append("\n开机进入  ·  ").append(bootStatus(c));
+        if (nativeHome && !paused(c) && p.getBoolean("boot_home", false)) {
+            String guard = !serviceEnabled(c) || !HomeKeyService.connected
+                    ? "若重启后被原桌面覆盖，可启用 Home 兼容服务并确认已连接"
+                    : tracked.isEmpty() ? "需先识别原桌面，才能核对前台窗口"
+                    : !canIdentifyBootAutomatically(c) ? "此设备无法识别本次冷启动"
+                    : "开机首分钟内，确认原桌面在前台时可恢复一次";
+            out.append("\n开机覆盖恢复  ·  ").append(guard);
+        }
         String confirmed = bootConfirmationStatus(c);
         if (!confirmed.isEmpty()) out.append("\n开机人工确认  ·  ").append(confirmed);
         if (paused(c)) out.append("\n已暂停恢复：").append(p.getString("setup_pause_reason", "请重新确认"));

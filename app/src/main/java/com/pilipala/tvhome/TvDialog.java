@@ -25,6 +25,7 @@ final class TvDialog extends Dialog {
     private LinearLayout body;
     private LinearLayout panel;
     private boolean returning;
+    private boolean shownOnce;
     private PanelWindow surface;
     private boolean showing;
     private View savedFocus;
@@ -64,7 +65,8 @@ final class TvDialog extends Dialog {
     @Override public void show(){
         forwardDismiss=false;
         if(panel==null)super.create();
-        if(returning&&returnAction!=null)returnAction.run();
+        if((returning||shownOnce)&&returnAction!=null)returnAction.run();
+        shownOnce=true;
         surface=((MainActivity)spec.activity).panelWindow();
         showing=true;
         surface.present(this,panel,spec.preview!=null,spec.centered,spec.network);
@@ -103,6 +105,125 @@ final class TvDialog extends Dialog {
         spec.message=value;
         if(messageView!=null)messageView.setText(value);
     }
+    void updateItems(String[] nextItems){
+        if(nextItems==null||spec.items==null)return;
+        if(spec.orderKey!=null&&nextItems.length!=spec.items.length)return;
+        spec.items=nextItems;
+        if(body==null)return;
+        if(spec.orderKey!=null){
+            for(TextView item:itemViews){
+                if(item.getTag() instanceof Integer){
+                    int idx=(Integer)item.getTag();
+                    if(idx>=0&&idx<nextItems.length){
+                        item.setText(nextItems[idx]);
+                        item.setContentDescription(nextItems[idx]);
+                    }
+                }
+            }
+            return;
+        }
+        int oldCount=itemViews.size();
+        int common=Math.min(oldCount,nextItems.length);
+        for(int i=0;i<common;i++){
+            TextView item=itemViews.get(i);
+            item.setText(nextItems[i]);
+            item.setContentDescription(nextItems[i]);
+        }
+        if(nextItems.length>oldCount){
+            int choicePrefix=spec.view!=null?1:0;
+            for(int idx=oldCount;idx<nextItems.length;idx++){
+                TextView item=buildItemRow(idx);
+                itemViews.add(item);
+                if(itemOrder!=null)itemOrder.add(idx);
+                body.addView(item,Math.min(body.getChildCount(),itemsOffset+idx),rowParams());
+                choices.add(Math.min(choices.size(),choicePrefix+idx),item);
+            }
+        }else if(nextItems.length<oldCount){
+            View focused=getCurrentFocus();
+            boolean focusRemoved=false;
+            for(int idx=oldCount-1;idx>=nextItems.length;idx--){
+                TextView removed=itemViews.remove(idx);
+                if(removed==focused||removed==savedFocus)focusRemoved=true;
+                if(removed==savedFocus)savedFocus=null;
+                body.removeView(removed);
+                choices.remove(removed);
+                if(itemOrder!=null&&idx<itemOrder.size())itemOrder.remove(idx);
+            }
+            if(lastItem>=itemViews.size())lastItem=Math.max(0,itemViews.size()-1);
+            if(focusRemoved||(focused==null&&isShowing())){
+                View fallback=!itemViews.isEmpty()?itemViews.get(itemViews.size()-1)
+                        :(!choices.isEmpty()?choices.get(0):null);
+                if(fallback!=null){
+                    if(focusRemoved)savedFocus=fallback;
+                    if(isShowing())fallback.requestFocus();
+                }
+            }
+        }
+    }
+    private TextView buildItemRow(final int index){
+        TextView item=row(spec.items[index],spec.single&&index==spec.selected);
+        if(spec.icons!=null&&index<spec.icons.length&&spec.icons[index]!=null){
+            android.graphics.drawable.Drawable icon=spec.icons[index];
+            icon.setBounds(0,0,dp(32),dp(32));
+            item.setCompoundDrawables(icon,null,null,null);
+            item.setCompoundDrawablePadding(dp(14));
+            item.setMaxLines(2);
+            item.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        }
+        if(spec.signals!=null&&index<spec.signals.length&&spec.signals[index]>=0){
+            item.setSingleLine(true);
+            item.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            SignalDrawable signal=new SignalDrawable(spec.signals[index],spec.secured!=null&&spec.secured[index],spec.connected!=null&&spec.connected[index]);
+            signal.setBounds(0,0,dp(spec.network?68:28),dp(24));
+            item.setCompoundDrawables(null,null,signal,null);
+            item.setCompoundDrawablePadding(dp(spec.network?8:20));
+            item.setContentDescription(spec.items[index]+"，信号"+new String[]{"弱","一般","良好","强"}[spec.signals[index]]);
+        }
+        if(spec.single)item.setAccessibilityDelegate(new View.AccessibilityDelegate(){
+            @Override public void onInitializeAccessibilityNodeInfo(View host,android.view.accessibility.AccessibilityNodeInfo info){
+                super.onInitializeAccessibilityNodeInfo(host,info);
+                info.setCheckable(true);
+                info.setChecked(index==spec.selected);
+            }
+        });
+        if(spec.network&&index==0&&spec.wifiEnabled!=null){
+            ToggleDrawable toggle=new ToggleDrawable(spec.wifiEnabled);
+            toggle.setBounds(0,0,dp(52),dp(32));
+            item.setCompoundDrawables(null,null,toggle,null);
+            item.setCompoundDrawablePadding(dp(12));
+            item.setContentDescription("Wi-Fi，"+(spec.wifiEnabled?"已开启":"已关闭"));
+            item.setAccessibilityDelegate(new View.AccessibilityDelegate(){
+                @Override public void onInitializeAccessibilityNodeInfo(View view,android.view.accessibility.AccessibilityNodeInfo info){
+                    super.onInitializeAccessibilityNodeInfo(view,info);
+                    info.setClassName("android.widget.Switch");
+                    info.setCheckable(true);
+                    info.setChecked(spec.wifiEnabled);
+                }
+            });
+        }
+        item.setOnClickListener(v->{
+            if(!isShowing())return;
+            if(spec.items==null||index<0||index>=spec.items.length)return;
+            savedFocus=item;
+            // Close before invoking a callback so nested panels retain their focus/lifecycle.
+            forwardDismiss=true;
+            dismiss();
+            if(spec.itemClick!=null)spec.itemClick.onClick(this,index);
+        });
+        item.setTag(index);
+        if(spec.orderKey!=null)item.setOnLongClickListener(v->{
+            beginMove(index,true);
+            return true;
+        });
+        if(spec.network){
+            item.setTextSize(14);
+            item.setSingleLine(true);
+            item.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            item.setMinHeight(dp(37));
+            item.setPadding(dp(10),dp(6),dp(10),dp(6));
+        }
+        return item;
+    }
     private int moving=-1, lastItem, itemsOffset;
     private boolean swallowMoveRelease;
     private boolean forwardDismiss;
@@ -129,7 +250,11 @@ final class TvDialog extends Dialog {
     boolean isFullscreen(){
         return spec.fullscreen;
     }
+    private boolean controlGlass;
+    void useControlGlass(){controlGlass=true;}
+    boolean hasControlGlass(){return controlGlass;}
     int networkHeight(){
+        if(spec.view instanceof ControlCenter.Sheet)return ControlCenter.Sheet.HEIGHT;
         return Math.min(350,94+(spec.items==null?0:spec.items.length)*43);
     }
     void setBackAction(Runnable action){
@@ -160,11 +285,17 @@ final class TvDialog extends Dialog {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
-        panel = new LinearLayout(getContext());
+        panel = controlGlass?new ControlGlassPanel((MainActivity)spec.activity):new LinearLayout(getContext());
         panel.setOrientation(LinearLayout.VERTICAL);
         // Let the window renderer update scrolling rows without a panel-sized software cache.
         panel.setLayerType(View.LAYER_TYPE_NONE, null);
         panel.setClickable(true);
+        if (spec.view instanceof ControlCenter.Sheet) {
+            panel.addView(spec.view,new LinearLayout.LayoutParams(-1,-1));
+            choices.add(spec.view);
+            setContentView(panel);
+            return;
+        }
         if (spec.fullscreen) {
             panel.setPadding(0, 0, 0, 0);
             panel.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
@@ -185,22 +316,22 @@ final class TvDialog extends Dialog {
             return;
         }
         boolean preview=spec.preview!=null;
-        panel.setPadding(dp(spec.network?14:preview?14:22), dp(spec.network?14:preview?12:20), dp(spec.network?14:preview?14:22), dp(spec.network?10:preview?12:16));
+        panel.setPadding(dp(controlGlass?15:spec.network?14:preview?14:22), dp(spec.network?14:preview?12:20), dp(spec.network?14:preview?14:22), dp(spec.network?10:preview?12:16));
         GradientDrawable bg = background(0xFF171B23, dp(22));
         bg.setStroke(dp(1), 0x22FFFFFF);
-        panel.setBackground(bg);
+        if(!controlGlass)panel.setBackground(bg);
         TextView brand = text("M A R C O T V", 10, 0xFF8390A3);
         brand.setLetterSpacing(.12f);
-        if(!preview&&!spec.network)panel.addView(brand);
-        TextView title = text(spec.title, preview||spec.network?18:22, Color.WHITE);
+        if(!preview&&!spec.network&&!controlGlass)panel.addView(brand);
+        TextView title = text(spec.title, controlGlass?20:preview||spec.network?18:22, Color.WHITE);
         title.setTypeface(Typeface.create("sans-serif-medium", 0));
         title.setMaxLines(2);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setLineSpacing(dp(2), 1f);
-        title.setPadding(dp(spec.network?6:0), dp(preview||spec.network?0:6), 0, dp(preview||spec.network?6:12));
+        title.setPadding(dp(spec.network&&!controlGlass?6:0), dp(preview||spec.network?0:6), 0, dp(preview||spec.network?6:12));
         panel.addView(title);
         MotionScrollView scroll = new MotionScrollView(getContext());
-        scroll.setFadeColor(0xFF171B23);
+        scroll.setFadeColor(controlGlass?Color.TRANSPARENT:0xFF171B23);
         scroll.setFillViewport(false);
         scroll.setClipToPadding(true);
         scroll.setVerticalScrollBarEnabled(false);
@@ -240,67 +371,8 @@ final class TvDialog extends Dialog {
         }
         if (spec.items != null) for (int position = 0; position < itemOrder.size(); position++) {
             final int index = itemOrder.get(position);
-            TextView item = row(spec.items[index], spec.single && index == spec.selected);
-            if(spec.icons!=null&&index<spec.icons.length&&spec.icons[index]!=null){
-                android.graphics.drawable.Drawable icon=spec.icons[index];
-                icon.setBounds(0,0,dp(32),dp(32));
-                item.setCompoundDrawables(icon,null,null,null);
-                item.setCompoundDrawablePadding(dp(14));
-                item.setMaxLines(2);
-                item.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            }
-            if (spec.signals != null && index < spec.signals.length && spec.signals[index] >= 0) {
-                item.setSingleLine(true);
-                item.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                SignalDrawable signal = new SignalDrawable(spec.signals[index],spec.secured!=null&&spec.secured[index],spec.connected!=null&&spec.connected[index]);
-                signal.setBounds(0, 0, dp(spec.network?68:28), dp(24));
-                item.setCompoundDrawables(null, null, signal, null);
-                item.setCompoundDrawablePadding(dp(spec.network?8:20));
-                item.setContentDescription(spec.items[index] + "，信号" + new String[]{"弱", "一般", "良好", "强"}[spec.signals[index]]);
-            }
-            if (spec.single) item.setAccessibilityDelegate(new View.AccessibilityDelegate() {
-                @Override public void onInitializeAccessibilityNodeInfo(View host, android.view.accessibility.AccessibilityNodeInfo info) {
-                    super.onInitializeAccessibilityNodeInfo(host, info);
-                    info.setCheckable(true);
-                    info.setChecked(index == spec.selected);
-                }
-            });
-            if(spec.network&&index==0&&spec.wifiEnabled!=null){
-                ToggleDrawable toggle=new ToggleDrawable(spec.wifiEnabled);
-                toggle.setBounds(0,0,dp(52),dp(32));
-                item.setCompoundDrawables(null,null,toggle,null);
-                item.setCompoundDrawablePadding(dp(12));
-                item.setContentDescription("Wi-Fi，"+(spec.wifiEnabled?"已开启":"已关闭"));
-                item.setAccessibilityDelegate(new View.AccessibilityDelegate(){
-                    @Override public void onInitializeAccessibilityNodeInfo(View view,android.view.accessibility.AccessibilityNodeInfo info){
-                        super.onInitializeAccessibilityNodeInfo(view,info);
-                        info.setClassName("android.widget.Switch");
-                        info.setCheckable(true);
-                        info.setChecked(spec.wifiEnabled);
-                    }
-                });
-            }
-            item.setOnClickListener(v -> {
-                if(!isShowing())return;
-                savedFocus=item;
-                // Close before invoking a callback so nested panels retain their focus/lifecycle.
-                forwardDismiss=true;
-                dismiss();
-                if (spec.itemClick != null) spec.itemClick.onClick(this, index);
-            });
-            item.setTag(index);
+            TextView item = buildItemRow(index);
             itemViews.add(item);
-            if(spec.orderKey!=null)item.setOnLongClickListener(v->{
-                beginMove(index,true);
-                return true;
-            });
-            if(spec.network){
-                item.setTextSize(14);
-                item.setSingleLine(true);
-                item.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                item.setMinHeight(dp(37));
-                item.setPadding(dp(10),dp(6),dp(10),dp(6));
-            }
             body.addView(item,rowParams());
             choices.add(item);
         }
@@ -477,7 +549,7 @@ final class TvDialog extends Dialog {
         return p;
     }
     private TextView row(String value, boolean checked) {
-        final int restBg = checked ? 0xFF25354A : 0xFF222733;
+        final int restBg = controlGlass ? 0x454F6679 : checked ? 0xFF25354A : 0xFF222733;
         final int restText = checked ? 0xFF8CCBFF : 0xFFE8EEF5;
         final int focusedText = checked ? 0xFF0A5FD1 : 0xFF101318;
         TextView t = text(value, 16, restText);
@@ -500,7 +572,7 @@ final class TvDialog extends Dialog {
             }
             return true;
         });
-        final GradientDrawable fill=background(restBg,dp(12));
+        final GradientDrawable fill=background(restBg,dp(controlGlass?15:12));
         if(checked)fill.setStroke(dp(1),0x405AC8FA);
         t.setBackground(fill);
         UiMotion focusMotion=new UiMotion(t,0,32,progress->{

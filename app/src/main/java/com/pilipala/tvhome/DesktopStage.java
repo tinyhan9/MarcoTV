@@ -21,6 +21,7 @@ final class DesktopStage extends FrameLayout {
     final FrameLayout sceneContainer;
     final LiveWallpaperView liveWallpaper;
     final HomeView home;
+    private final MainActivity host;
 
     private final GradientDrawable borderDrawable = new GradientDrawable();
     private float cornerRadius;
@@ -31,6 +32,7 @@ final class DesktopStage extends FrameLayout {
     DesktopStage(MainActivity host, HomeView home) {
         super(host);
         this.home = home;
+        this.host = host;
         setFocusable(false);
         setClipChildren(false);
         setClipToPadding(false);
@@ -76,6 +78,12 @@ final class DesktopStage extends FrameLayout {
         );
     }
 
+    @Override protected void dispatchDraw(Canvas canvas){
+        super.dispatchDraw(canvas);
+        int dim=host.controlCenter.dimColor();
+        if(Color.alpha(dim)>0)canvas.drawColor(dim);
+    }
+
     void invalidateBackdrop() {
         if (backdropView.getVisibility() == VISIBLE) {
             backdropView.invalidate();
@@ -86,6 +94,7 @@ final class DesktopStage extends FrameLayout {
         boolean active = overview > 0.001f;
         boolean wasActive = lastOverview > 0.001f;
         lastOverview = overview;
+        liveWallpaper.setOverviewActive(active);
 
         if (active) {
             if (backdropView.getVisibility() != VISIBLE) {

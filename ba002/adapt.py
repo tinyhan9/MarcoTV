@@ -242,7 +242,10 @@ def patch_manifest(stage: Path, debuggable: bool) -> None:
         raise SystemExit("[ba002] manifest 里找不到 android:versionCode")
     official_code = int(match.group(1))
     release_code = official_code * VERSION_CODE_SCALE + RELEASE_REVISION
-    if RELEASE_REVISION:
+    # 判据是「算出来的和上游不一样」，不是 RELEASE_REVISION 的真假：
+    # 修订位归 0 时（上游刚发过新版）应当写 51 -> 510，但 if 0: 是假，
+    # 那段替换会被静默跳过，manifest 里留着上游的 51，装上就是降级。
+    if release_code != official_code:
         text = text.replace(
             f'android:versionCode="{official_code}"',
             f'android:versionCode="{release_code}"',
@@ -335,7 +338,7 @@ REPO_BRANCH = "ba002"
 #   上游 0.21.4 = 47  →  本分支 471（大于 462，仍是升级）
 #
 # 每次本分支单独发修订版时 +1；上游发新版时归 0 或保留（结果都会变大）。
-RELEASE_REVISION = 12
+RELEASE_REVISION = 0
 VERSION_CODE_SCALE = 10
 FEED_PATH = "docs/updates/"
 

@@ -83,6 +83,16 @@ public final class SettingsMigrationChecks {
                 &&"b".equals(SettingsCatalog.expectedType("home","recent_enabled"))
                 &&SettingsCatalog.allowed("home","recent_wake")
                 &&"b".equals(SettingsCatalog.expectedType("home","recent_wake"))
+                &&SettingsCatalog.allowed("home","weather_enabled")
+                &&"b".equals(SettingsCatalog.expectedType("home","weather_enabled"))
+                &&SettingsCatalog.allowed("home","ambient_weather")
+                &&"b".equals(SettingsCatalog.expectedType("home","ambient_weather"))
+                &&SettingsCatalog.allowed("home","clock_color_mode")
+                &&"i".equals(SettingsCatalog.expectedType("home","clock_color_mode"))
+                &&Arrays.equals(SettingsCatalog.range("clock_color_mode"),new int[]{0,9})
+                &&SettingsCatalog.allowed("home","weather_size")
+                &&"i".equals(SettingsCatalog.expectedType("home","weather_size"))
+                &&Arrays.equals(SettingsCatalog.range("weather_size"),new int[]{75,135})
                 &&SettingsCatalog.allowed("cast","cast_mode")
                 &&"i".equals(SettingsCatalog.expectedType("cast","cast_mode"))
                 &&Arrays.equals(SettingsCatalog.range("cast_mode"),new int[]{0,2})
@@ -127,14 +137,24 @@ public final class SettingsMigrationChecks {
             }
         }
         check("taxonomy_categories_sections_and_items_are_unique_and_complete",taxonomyValid&&SettingsTaxonomy.totalItems()==itemKeys.size()&&inlineToggles>=6);
+        check("settings_has_single_app_management_entry",SettingsTaxonomy.findItem("app_manager")==null
+                &&SettingsTaxonomy.findItem("all_apps").hint.contains("长按"));
         boolean coreCovered=true;
-        for(String required:new String[]{"magic_desktop","wallpaper","ambient_enabled","ambient_pure_wallpaper","ambient_sleep","ambient_preview",
-                "add_app","all_apps","app_manager","tv_sort","pinned_cards","favorite_cards","hidden_cards","now_playing","playback_source",
+        for(String required:new String[]{"magic_desktop","wallpaper","weather","ambient_enabled","ambient_pure_wallpaper","ambient_sleep","ambient_preview",
+                "add_app","all_apps","tv_sort","pinned_cards","favorite_cards","hidden_cards","now_playing","playback_source",
                 "default_home","home_compat","home_gestures","restore_home","boot_home","recent_wake","recent_enabled","recent_open","recent_style",
-                "wifi","cast","phone","sound","updates","health_status","backup","diagnostics","adb_restore","guide","device_info","about"}){
+                "wifi","cast","phone","sound","updates","health_status","backup","diagnostics","adb_restore","contact_author","guide","device_info","about"}){
             coreCovered&=SettingsTaxonomy.findItem(required)!=null;
         }
         check("taxonomy_covers_every_existing_launcher_setting",coreCovered);
+        SettingsTaxonomy.Item contactItem=SettingsTaxonomy.findItem("contact_author");
+        check("taxonomy_contact_author_lists_socials_and_community_group",
+                contactItem!=null
+                &&"联系与反馈作者".equals(contactItem.title)
+                &&contactItem.hint.contains("PILIPALA来信")
+                &&contactItem.hint.contains("小红书")&&contactItem.hint.contains("B站")
+                &&contactItem.hint.contains("抖音")&&contactItem.hint.contains("公众号")&&contactItem.hint.contains("视频号")
+                &&contactItem.hint.contains("官网交流群"));
         System.out.println("OK "+passed+" settings migration checks");
     }
 }

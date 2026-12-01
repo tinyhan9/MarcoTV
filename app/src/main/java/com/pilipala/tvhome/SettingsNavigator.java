@@ -6,11 +6,9 @@ import android.animation.ArgbEvaluator;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -20,11 +18,7 @@ import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import java.text.Collator;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashSet;
-import java.util.Locale;
 
 /** Builds and navigates every settings panel; the activity only hosts dialogs. */
 final class SettingsNavigator {
@@ -90,8 +84,8 @@ final class SettingsNavigator {
     }
     void maintenance(){
         host.showDialog(new TvDialog.Builder(host).setPageId("maintenance").setTitle("维护与帮助")
-                .setOrder("maintenance","health","backup","diagnostics","guide","info","about","updates")
-                .setItems(new String[]{"状态中心","备份与恢复","本地诊断","首次使用引导","设备信息","关于 Marco TV","软件更新"},(d,w)->{
+                .setOrder("maintenance","health","backup","diagnostics","contact","guide","info","about","updates")
+                .setItems(new String[]{"状态中心","备份与恢复","本地诊断","联系与反馈作者","首次使用引导","设备信息","关于 Marco TV","软件更新"},(d,w)->{
             switch(w){
                 case 0:
                     host.health.status();
@@ -103,19 +97,39 @@ final class SettingsNavigator {
                     host.health.diagnostics();
                     break;
                 case 3:
-                    host.health.guide(0);
+                    contactAuthor();
                     break;
                 case 4:
-                    deviceInfo();
+                    host.health.guide(0);
                     break;
                 case 5:
-                    about();
+                    deviceInfo();
                     break;
                 case 6:
+                    about();
+                    break;
+                case 7:
                     host.updates.show();
                     break;
             }
         }).setNegativeButton("返回",null).create());
+    }
+    void contactAuthor(){
+        LinearLayout card=HealthPanel.qrInfoCard(host,ProjectInfo.COMMUNITY_GROUP_URL,
+                "手机扫码打开官网交流群","官网交流群二维码",ProjectInfo.contactAuthor());
+        host.showDialog(new TvDialog.Builder(host).centered()
+                .setPageId("contact_author")
+                .setTitle("联系与反馈作者")
+                .setView(card)
+                .setPositiveButton("提交问题反馈",(d,w)->new FeedbackPanel(host).show())
+                .setNeutralButton("打开官网交流群",(d,w)->{
+                    try{
+                        host.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(ProjectInfo.COMMUNITY_GROUP_URL)));
+                    }catch(RuntimeException error){
+                        host.toast("电视未提供浏览器，请用手机扫描左侧二维码打开官网交流群");
+                    }
+                })
+                .setNegativeButton("返回",null).create());
     }
     void deviceInfo(){
         host.showDialog(new TvDialog.Builder(host).setPageId("device_info").setTitle("设备信息")
@@ -506,92 +520,6 @@ final class SettingsNavigator {
             host.toast("电视未提供应用信息页面");
         }
     }
-    private static final class ManagedApp {
-        String pkg,label,version;
-        Intent intent;
-        boolean system,updatedSystem,pinned,hidden;
-        boolean canUninstall(){
-            return !system||updatedSystem;
-        }
-    }
-    private int appManagerGeneration;
-    void appManager(){
-        appManager(0);
-    }
-    void appManager(final int filter){
-        final String[] filterNames={"全部应用","可卸载应用","已隐藏应用","系统应用"};
-        final int mode=Math.max(0,Math.min(filterNames.length-1,filter));
-        final int req=++appManagerGeneration;
-        final int epoch=host.menuEpoch;
-        host.showDialog(new TvDialog.Builder(host).setPageId("app_manager").setTitle("应用管理 · "+filterNames[mode])
-                .setMessage("正在读取已安装应用…").setNegativeButton("返回",null).create());
-        host.loader.execute(()->{
-            ArrayList<ManagedApp> list=new ArrayList<>();
-            HashSet<String> seen=new HashSet<>();
-            PackageManager pm=host.getPackageManager();
-            try{
-                for(String category:new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER,Intent.CATEGORY_LAUNCHER}){
-                    for(ResolveInfo info:pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(category),0)){
-                        ActivityInfo a=info.activityInfo;
-                        if(a==null||!AppEntries.launchable(host,a)||a.packageName.equals(host.getPackageName())||!seen.add(a.packageName))continue;
-                        ManagedApp m=new ManagedApp();
-                        m.pkg=a.packageName;
-                        m.label=host.cards.name(m.pkg,String.valueOf(info.loadLabel(pm)));
-                        m.intent=new Intent(Intent.ACTION_MAIN).setComponent(new ComponentName(a.packageName,a.name))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
-                        int flags=a.applicationInfo.flags;
-                        m.system=(flags&ApplicationInfo.FLAG_SYSTEM)!=0;
-                        m.updatedSystem=(flags&ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)!=0;
-                        m.pinned=host.cards.contains("pinned",m.pkg);
-                        m.hidden=host.cards.contains("hidden",m.pkg);
-                        try{
-                            PackageInfo pi=pm.getPackageInfo(m.pkg,0);
-                            m.version=pi!=null&&pi.versionName!=null?pi.versionName:"";
-                        }catch(Exception ignored){
-                            m.version="";
-                        }
-                        if(mode==1&&!m.canUninstall())continue;
-                        if(mode==2&&!m.hidden)continue;
-                        if(mode==3&&!m.system)continue;
-                        list.add(m);
-                    }
-                }
-                Collator order=Collator.getInstance(Locale.CHINA);
-                Collections.sort(list,(a,b)->{
-                    int tierA=a.system?(a.updatedSystem?1:2):0;
-                    int tierB=b.system?(b.updatedSystem?1:2):0;
-                    if(tierA!=tierB)return Integer.compare(tierA,tierB);
-                    if(a.hidden!=b.hidden)return a.hidden?1:-1;
-                    return order.compare(a.label,b.label);
-                });
-            }catch(RuntimeException ignored){}
-            host.handler.post(()->{
-                if(req!=appManagerGeneration||host.isDestroyed()||epoch!=host.menuEpoch||!host.isPage("app_manager"))return;
-                String[] labels=new String[list.size()];
-                for(int i=0;i<list.size();i++){
-                    ManagedApp m=list.get(i);
-                    StringBuilder sb=new StringBuilder(m.label);
-                    if(m.pinned)sb.append(" [置顶]");
-                    if(m.hidden)sb.append(" [已隐藏]");
-                    if(m.system)sb.append(m.updatedSystem?" [系统·已更新]":" [系统]");
-                    if(!m.version.isEmpty())sb.append(" · v").append(m.version);
-                    sb.append(!m.system?" · 可卸载":(m.updatedSystem?" · 可卸载更新":" · 系统内置"));
-                    labels[i]=sb.toString();
-                }
-                int nextFilter=(mode+1)%filterNames.length;
-                TvDialog.Builder b=new TvDialog.Builder(host).setPageId("app_manager")
-                        .setTitle("应用管理 · "+filterNames[mode]+"（"+list.size()+"）")
-                        .setMessage(list.isEmpty()?"当前筛选下没有应用，可切换筛选条件查看。":"选择应用进行打开、置顶、隐藏、系统确认卸载或查看系统应用信息。")
-                        .setNeutralButton("切换："+filterNames[nextFilter],(d,w)->appManager(nextFilter))
-                        .setNegativeButton("返回",null);
-                if(!list.isEmpty())b.setItems(labels,(d,w)->{
-                    ManagedApp m=list.get(w);
-                    managePackage(m.pkg,m.label,m.intent);
-                });
-                host.showDialog(b.create());
-            });
-        });
-    }
     void managePackage(final String pkg,final String label,final Intent launchIntent){
         String version="";
         boolean system=false,updated=false;
@@ -642,11 +570,13 @@ final class SettingsNavigator {
                     }else if(w==2){
                         if(pinned)host.cards.unpin(pkg);
                         else host.cards.pinFirst(pkg);
+                        host.drawer.managementChanged();
                         host.loadApplications();
                         host.toast(pinned?"已取消置顶":"已置顶到首位");
                         managePackage(pkg,label,launchIntent);
                     }else if(w==3){
                         host.cards.toggle("hidden",pkg,!hidden);
+                        host.drawer.managementChanged();
                         host.loadApplications();
                         host.toast(hidden?"已恢复显示到桌面":"已从桌面隐藏");
                         managePackage(pkg,label,launchIntent);

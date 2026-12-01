@@ -20,6 +20,7 @@ import java.util.concurrent.*;
 /** A small, offline Android TV launcher. All application artwork comes from installed packages. */
 public final class MainActivity extends Activity {
     CardStore cards;
+    ControlCenter controlCenter;
     NetworkPanel network;
     SettingsNavigator navigator;
     CoverManager cover;
@@ -30,6 +31,7 @@ public final class MainActivity extends Activity {
     BackupPanel backups;
     HealthPanel health;
     UpdatePanel updates;
+    WeatherRepository weather;
     PhoneManager phone;
     CastManager cast;
     PreviewPreferences previewPreferences;
@@ -61,6 +63,10 @@ public final class MainActivity extends Activity {
     final AppCatalog catalog = new AppCatalog(this);
     private final WallpaperLoader wallpapers = new WallpaperLoader(this);
     private boolean ambientRequested;
+    private String pendingHomeReturnSource;
+    private long pendingHomeReturnAt = -1L;
+    private boolean lastLiveWallpaperAllowed;
+    private boolean liveWallpaperLoggedOnce;
     final Handler handler = new Handler(Looper.getMainLooper());
     final ExecutorService loader = Executors.newSingleThreadExecutor();
     final LatestTaskQueue appReads=new LatestTaskQueue("Marco-apps");
@@ -114,6 +120,7 @@ public final class MainActivity extends Activity {
     private final BroadcastReceiver packageChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (intent.getData() != null) ArtworkCache.invalidatePackage(intent.getData().getSchemeSpecificPart());
+            drawer.packagesChanged();
             SystemIntegration.syncTrackedHomeAfterPackageChange(MainActivity.this);
             loadApplications();
         }
@@ -123,6 +130,7 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         normalizeViewportMetrics();
         arrivalGate.onCreateIntent(getIntent(), getIntent().getBooleanExtra("recent_apps", false), state != null);
+        captureHomeReturnTrace(getIntent(), "on_create");
         SystemIntegration.clearStandbyWakeReturn(this);
         HomeSetup.markCompatResetIfInterrupted(this);
         Diagnostics.init(this);
@@ -152,6 +160,7 @@ public final class MainActivity extends Activity {
         AmbientIntegration.configure(this);
         cards = new CardStore(this);
         ArtworkCache.configure(this);
+        controlCenter = new ControlCenter(this);
         network = new NetworkPanel(this, this::showDialog);
         navigator = new SettingsNavigator(this);
         cover = new CoverManager(this);
@@ -162,6 +171,7 @@ public final class MainActivity extends Activity {
         backups=new BackupPanel(this);
         health=new HealthPanel(this);
         updates=new UpdatePanel(this);
+        weather=new WeatherRepository(this);
         recents=new RecentApps(this);
         playback = new NowPlaying(this);
         registerReceiver(playbackAccess, new IntentFilter(PlaybackListenerService.CHANGED));
@@ -191,8 +201,17 @@ public final class MainActivity extends Activity {
         if(getIntent().hasCategory(Intent.CATEGORY_HOME)&&recents.enabled())homePressTracker.press(SystemClock.elapsedRealtime(),preferences.getInt("recent_double_ms",
                 400));
         if(getIntent().getBooleanExtra("recent_apps",false))handler.post(recents::show);
-        if(firstInstall&&!getSharedPreferences("onboarding",0).getBoolean("done",false))handler.post(()->{
-            if(foreground)health.guide(0);
+        SharedPreferences onboardingPrefs=getSharedPreferences("onboarding",0);
+        boolean recentLaunch=getIntent().getBooleanExtra("recent_apps",false);
+        boolean wakeLaunch=getIntent().getBooleanExtra("wake_recovery",false);
+        if(ProjectInfo.shouldShowFirstLaunchNotice(onboardingPrefs.getBoolean("official_notice_seen",false),
+                recentLaunch,wakeLaunch,ambientRequested)){
+            final boolean offerGuideNext=firstInstall&&!onboardingPrefs.getBoolean("done",false);
+            handler.post(()->{
+                if(foreground&&!dialogs.open()&&(recents==null||!recents.visible))health.officialNotice(offerGuideNext);
+            });
+        }else if(firstInstall&&!onboardingPrefs.getBoolean("done",false))handler.post(()->{
+            if(foreground&&!dialogs.open()&&(recents==null||!recents.visible))health.guide(0);
         });
     }
 
@@ -241,6 +260,7 @@ public final class MainActivity extends Activity {
         foreground = true;
         HomeSetup.resolvePendingPicker(this);
         HomeSetup.finishCompatibilityConsent(this);
+        SystemIntegration.resumePendingHomeServiceRebind(this);
         HomeSetup.reconcile(this);
         arrivalGate.onResume(this, hasWindowFocus(), isPanelWindowFocused(), isFinishing(), isDestroyed());
         Diagnostics.foreground(true);
@@ -270,23 +290,73 @@ public final class MainActivity extends Activity {
         dialogs.resume();
         syncLiveWallpaper();
         if(network!=null)network.resume();
+        if(controlCenter!=null)controlCenter.resume();
         if(cast!=null)cast.resume();
         if(playback!=null)playback.refresh();
         if(home!=null&&!home.rows.isEmpty())sortCurrentApps();
         if(updates!=null)updates.resume();
+        if(weather!=null){
+            if(home!=null)home.setWeather(weather.current());
+            weather.refresh(false);
+        }
         if(defaultHome!=null)defaultHome.resumed();
         FeedbackPanel.maybeOffer(this);
+        if (pendingHomeReturnAt >= 0L) {
+            long now = SystemClock.elapsedRealtime();
+            android.util.Log.i("MarcoTVSystem", "HOME_TRACE focus=resumed source=" + pendingHomeReturnSource
+                    + " sinceLaunchMs=" + (now - pendingHomeReturnAt)
+                    + " hasWindowFocus=" + hasWindowFocus() + " elapsed=" + now);
+            if (hasWindowFocus()) {
+                android.util.Log.i("MarcoTVSystem", "HOME_TRACE focus=window_focused source=" + pendingHomeReturnSource
+                        + " sinceLaunchMs=" + (now - pendingHomeReturnAt) + " elapsed=" + now);
+                pendingHomeReturnAt = -1L;
+                pendingHomeReturnSource = null;
+            }
+        }
+    }
+
+    private void captureHomeReturnTrace(Intent intent, String stageName) {
+        if (intent == null) return;
+        String source = intent.getStringExtra("home_return_source");
+        long at = intent.getLongExtra("home_return_at", -1L);
+        if (source == null && Intent.ACTION_MAIN.equals(intent.getAction()) && intent.hasCategory(Intent.CATEGORY_HOME)) {
+            source = "native_home";
+            at = SystemClock.elapsedRealtime();
+        }
+        if (source != null && at >= 0L) {
+            intent.removeExtra("home_return_source");
+            intent.removeExtra("home_return_at");
+            pendingHomeReturnSource = source;
+            pendingHomeReturnAt = at;
+            long now = SystemClock.elapsedRealtime();
+            android.util.Log.i("MarcoTVSystem", "HOME_TRACE focus=" + stageName + " source=" + source
+                    + " sinceLaunchMs=" + (now - at) + " elapsed=" + now);
+        }
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         arrivalGate.onWindowFocusChanged(this, hasFocus, isPanelWindowFocused(), isFinishing(), isDestroyed());
+        if (hasFocus) {
+            if (pendingHomeReturnAt >= 0L) {
+                long now = SystemClock.elapsedRealtime();
+                android.util.Log.i("MarcoTVSystem", "HOME_TRACE focus=window_focused source=" + pendingHomeReturnSource
+                        + " sinceLaunchMs=" + (now - pendingHomeReturnAt) + " elapsed=" + now);
+                pendingHomeReturnAt = -1L;
+                pendingHomeReturnSource = null;
+            }
+            if (foreground) {
+                fullscreen();
+                syncLiveWallpaper();
+            }
+        }
     }
 
     @Override protected void onPause() {
         if(phone!=null)phone.clearPreview();
         if(updates!=null)updates.pause();
         if(network!=null)network.pause();
+        if(controlCenter!=null)controlCenter.pause();
         foreground = false;
         arrivalGate.onPause();
         syncLiveWallpaper();
@@ -339,6 +409,7 @@ public final class MainActivity extends Activity {
             unregisterReceiver(packageChanges);
             unregisterReceiver(timeChanges);
         }
+        if(weather!=null)weather.destroy();
         super.onDestroy();
     }
 
@@ -350,6 +421,7 @@ public final class MainActivity extends Activity {
                 preferences.getInt("recent_double_ms",400));
         else if(!intent.hasCategory(Intent.CATEGORY_HOME))homePressTracker.reset();
         arrivalGate.onNewIntent(intent, recent);
+        captureHomeReturnTrace(intent, "new_intent");
         recents.close();
         if(cast!=null&&cast.isPlaying())cast.stopPlayback();
         closeMenus();
@@ -379,13 +451,24 @@ public final class MainActivity extends Activity {
 
     void syncLiveWallpaper() {
         if (stage == null) return;
+        boolean opaqueDialog = dialogs.isOpaqueFullscreen();
+        boolean animatingClose = panels != null && panels.isAnimatingClose();
+        boolean castPlaying = cast != null && cast.isPlaying();
         boolean allow = foreground
                 && !isDestroyed()
                 && !isFinishing()
                 && !screensaver.sleepReleased
-                && (cast == null || !cast.isPlaying())
-                && !dialogs.isOpaqueFullscreen()
-                && (panels == null || !panels.isAnimatingClose());
+                && !castPlaying
+                && !opaqueDialog
+                && !animatingClose;
+        if (stage.liveWallpaper.hasVideo() && (!liveWallpaperLoggedOnce || allow != lastLiveWallpaperAllowed)) {
+            liveWallpaperLoggedOnce = true;
+            lastLiveWallpaperAllowed = allow;
+            android.util.Log.i("MarcoTV", "Live wallpaper sync allow=" + allow
+                    + " fg=" + foreground + " sleepReleased=" + screensaver.sleepReleased
+                    + " cast=" + castPlaying + " opaqueDialog=" + opaqueDialog
+                    + " closingPanel=" + animatingClose);
+        }
         stage.liveWallpaper.setActive(allow);
     }
 
@@ -397,7 +480,13 @@ public final class MainActivity extends Activity {
         catalog.sortCurrent();
     }
 
+    @Override public void onUserInteraction() {
+        super.onUserInteraction();
+        HomeSetup.endNativeBootCover(this);
+    }
+
     void launch(Tile tile) {
+        HomeSetup.endNativeBootCover(this);
         try {
             startActivity(tile.intent);
             if(tile.kind==0)AppOrder.opened(preferences,tile.id);

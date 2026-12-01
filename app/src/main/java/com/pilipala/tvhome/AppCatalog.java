@@ -62,7 +62,7 @@ final class AppCatalog {
         return tile;
     }
 
-    private static Drawable loadHighResDrawable(PackageManager pm, ResolveInfo resolve, boolean banner) {
+    static Drawable loadHighResDrawable(PackageManager pm, ResolveInfo resolve, boolean banner) {
         try {
             ActivityInfo ai = resolve.activityInfo;
             int resId = banner
@@ -226,8 +226,11 @@ final class AppCatalog {
                     host.allTiles.clear();
                     host.allTiles.addAll(catalog);
                     host.home.rows = result;
-                    host.home.resetToApps();
-                    if (focusedId != null) {
+                    // Pinning, hiding or uninstalling from the drawer refreshes these rows
+                    // in the background. Keep the header slot the user is navigating.
+                    boolean keepHeader=host.home.row==-1&&host.focusAfterLoad==null;
+                    if(!keepHeader)host.home.resetToApps();
+                    if (!keepHeader && focusedId != null) {
                         for (int i = 0; i < result.size(); i++) if (result.get(i).orderKey.equals(focusedRow)) {
                             Row r = result.get(i);
                             for (int j = 0; j < r.tiles.size(); j++) if (r.tiles.get(j).id.equals(focusedId)) {

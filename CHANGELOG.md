@@ -1,5 +1,43 @@
 # 更新记录
 
+## 0.22.2 · 2026-12-01
+
+- 时钟旁新增控制中心，提供 Wi-Fi、媒体音量、桌面亮度、互联授权和电视设置。Wi-Fi 子页沿用玻璃样式，底部按钮聚焦时完整显示。桌面亮度调节 Marco TV 的画面。
+- 首页左上角展开后可打开「全部应用」。磨砂玻璃抽屉支持宽幅应用图标，长按可管理或卸载。
+- Marco 互联支持已授权手机扫码发送 APK、ZIP 等文件，电视上可查看、另存或打开收到的文件。另修复 Android 6 上部分壁纸传输失败。
+- 兼容模式在已有原厂桌面前台证据时尝试恢复重启后的桌面。效果取决于电视固件。
+
+适用于 Android 6.0 及以上。控制中心和 Wi-Fi 入口已在小米 MiTV-ASTP0（Android 9）上验证。受限系统版适用于拦截第三方 HOME 声明的设备，请按对应版本安装。Lite 版与安装助手沿用现有版本。
+
+## 0.22.1 · 2026-11-28
+
+- **首页左上角顶栏默认收起与亮壁纸自适应联动**：
+  - 恢复左上角 `MARCO TV` 折叠顶栏菜单（`HomeHeaderMenu`：默认仅显示品牌徽标胶囊，按确认展开「设置 / Marco 互联 / Magic Desktop / 应用管理」，操作后自动收起），并与 `0.22.0` 的 `DesktopContrast` 亮壁纸自适应对比度平滑衔接。
+- **设置页全屏窗口修复（消除四周漏出下层桌面，Issue #5）**：
+  - 新增 `PanelWindowTheme`（全屏、透明窗口背景消除系统默认边框/阴影、`windowIsFloating=false`）并在 `PanelWindow` 中启用 `configureFullscreenWindow()`、`clearAncestorInsets()` 与不透明背景铺底 `applyDecorBackdrop()`，彻底解决设置页与弹窗四周露边问题。
+- **默认桌面守护模式与小米蓝牙遥控器音量长按兼容**：
+  - 默认守护模式统一为「原桌面窗口回拉」（不再默认开启全局无障碍按键过滤），结合 `TaskBridgeClient` / `TaskBridgeServer` v3 音量辅助与 5 秒自动让路机制，解决小米等机型蓝牙遥控器长按音量失灵问题；新增首次启动官方免费声明与设置页联系作者入口。
+- **海信 JUOS / OEM 桌面回拉、超时防护与动态壁纸降级增强**：
+  - 新增 `HomeWindowPullPolicy`（0 ms 前沿拉回、跨来源去重、`HOME_TRACE` 与 2500 ms 长按安全超时恢复），同步整合 `LiveWallpaperPolicy` 与 `LiveWallpaperView` SurfaceView 降级回退及卡死监测，以及 `FeedbackPanel` 的 `dialogs.replace` 平滑切换。
+
+## 0.22.0 · 2026-11-28
+
+- **首页时间颜色自定义 & 全局亮壁纸联动自适应**：
+  - `DesktopContrast` 新增 10 种时钟配色方案（「智能自适应」+ 8 款美学预设 + HSL「自定义颜色」色相/明度双滑块 + 「文字对比阴影」开关强度），并融入 `PersonalizationPanel`（Magic Desktop 增至 29 项折叠参数卡）与「Marco 互联」手机网页端预设/预览。
+  - `WallpaperLoader` 与 `MarcoDreamService` 后台采样壁纸左上顶栏、右上时钟与中下方卡片区域亮度，并结合 `wallpaper_dim` 自动切换深色墨字与浅色亮字：当壁纸偏白或浅色时，联动适配首页左上顶栏焦点胶囊/图标/文字、右上 Wi-Fi 图标、日期/天气文字、行标题、圆角磨砂角标与卡片名称的深浅对比与亮白描边；进入压暗屏保时，深色墨字自动平滑提亮回纯白防止隐身。
+- **日期下方桌面天气模块（本机探测优先 + 在线补齐）**：
+  - 新增 `LocalWeatherProbe`（免联网探测小米/TCL/海信/创维/康佳/OmniJaws 等本机天气 ContentProvider、`Settings.System/Global` 及粘性广播并生成诊断报告）、`WeatherSnapshot` / `WeatherIcons` 纯 Canvas 矢量渲染及 `WeatherRepository`（放行 `open-meteo.com` HTTPS 预报与城市检索，复用 `WeatherRefreshPolicy` 限频防抖与本地缓存，屏保同步支持天气展示）。
+  - 「设置 → 通用与桌面 → 桌面天气」与 Magic Desktop 开放完整自定义项：开关、数据来源（自动本机优先+在线补齐 / 仅本机系统天气 / 在线城市天气）、12 个常用城市预设与搜索（无需位置权限）、图标显隐、彩色/单色图标、实时温度、温度范围、降雨概率显示模式、城市名、屏保天气及大小缩放，同步接入「Marco 互联」网页控制面板。
+- **更新渠道隔离回归守卫**：
+  - 核实更新源与壁纸目录路由完全隔离，并在 `UpdatePolicyChecks` 补充 `/wallpapers/*` URL 拒绝回归断言。
+
+## Marco TV Lite 0.4.0 · 2026-11-28
+
+- **全面下放完整版高兼容视觉与桌面天气特性（纯 API 14 / 零联网 / `dex 035`）**：
+  - 接入共享 `DesktopContrast` 与 `ClockScene`：支持亮壁纸顶栏/时钟/卡片行自适应对比、时间颜色模式与阴影调节、以及 `card_surface` 卡片光学高光质感与圆角磨砂行标题角标。
+  - 接入免联网 `LocalWeatherProbe`、`WeatherSnapshot` 与 `WeatherIcons`：新增「桌面天气探测」页，自动一次性异步探测本机系统天气并在日期下方展示（不引入周期重绘，可自定义图标、彩色/单色、温度范围、降水概率与尺寸）。
+  - 新增「首张卡片左按快捷导航栏」、本地多壁纸图库管理（导入/切换/删除）、非桌面 Activity 手动添加入口，以及 Android 5.0+（API 21+）反射识别电视硬件输入源独立行（Magic Desktop 扩充至 29 项可调参数，兼容 0.3.x 旧版备份）。
+
 ## 0.21.3 · 2026-11-24
 
 - **默认桌面启用分流、事务化取消与偏好保护**：

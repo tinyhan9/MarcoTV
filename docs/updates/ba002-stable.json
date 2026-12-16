@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "edition": "standard",
-  "versionCode": 510,
-  "versionName": "0.22.2",
+  "versionCode": 570,
+  "versionName": "0.26.0",
   "minSdk": 23,
-  "size": 1827267,
-  "sha256": "498253bf1f6562eedba0068ecca76b96ebae17cc1cd82d1846b2df9d65fcd048",
-  "url": "https://github.com/tinyhan9/MarcoTV/releases/download/v0.22.2-ba002/MarcoTV-0.22.2-BA002.apk",
+  "size": 1953641,
+  "sha256": "8e60de44dd078644c9f17e44c237beedd68387a2c560e19c8b77695b4c78c97a",
+  "url": "https://github.com/tinyhan9/MarcoTV/releases/download/v0.26.0-ba002/MarcoTV-0.26.0-BA002.apk",
   "prerelease": false,
-  "notes": "## 0.22.2 · BA002 适配版\n\n跟随上游 0.22.2。versionName 0.21.3 → **0.22.2**，versionCode 472 → **510**。\n\n### 上游带来的新功能\n\n- **时钟旁控制中心**：Wi-Fi、媒体音量、桌面亮度、互联授权、电视设置\n- **全部应用抽屉**：首页左上角展开后打开，磨砂玻璃样式，长按可管理或卸载\n- **Marco 互联文件传输**：已授权手机扫码发送 APK、ZIP 等文件\n- **兼容模式重写**：改用 HomeWindowPullPolicy，收到原厂桌面窗口事件即拉回（0 ms 前沿拉回，单次跟进，每回合最多 4 次）\n\n### 本分支的适配（未受影响）\n\n- 包名 com.xiaopaitech.plauncher.marcotv：命中 Skyworth 白名单前缀\n- Ba002BootRelay：开机 + 每次进程启动抢回前台\n- Ba002ForegroundWatch：独立线程轮询（小米电视 4A 收不到无障碍事件，只能靠它）\n- 更新源指向本仓库，docs/updates/ 同时存放 feed 与 APK\n\n### 本次修复\n\nadapt.py 在 RELEASE_REVISION = 0 时会静默跳过 versionCode 改写，因为守卫写的是 `if RELEASE_REVISION`。上游升到 51 后算出来是 510，但守卫是假，manifest 里留着 51，装到盒子上就是降级。改成比较算出的值与上游值。\n\n### 已验证\n\n- 22 项 relay 策略检查\n- 24 项更新源检查\n- release 检查（文件白名单、路径、链接）\n\n### 未验证\n\n两台设备上的实际安装与桌面行为。盒子当前 462，创维电视当前 472，都低于 510。\n"
+  "notes": "# Marco TV 0.26.0 · 极光盒子 7X（BA002）适配版\n\n跟随上游 [Marco TV](https://github.com/Pilipala9919/MarcoTV) 0.26.0（versionCode 57，适配后 570）。\n上游作者 Pilipala，本分支只做 BA002 适配，功能与上游一致。\n\n## 上游 0.26.0 的变化\n\n- **全量整合 + 低配电视流畅度优化**：整合 `0.22.2` / `0.22.3`（离开桌面释放动态壁纸解码器、手机传文件收件夹、Android 6 壁纸传输修复）与新版控制中心、毛玻璃「全部应用」抽屉、自定义首页分组、悬停合并文件夹、自动磁贴合成、性能档位、焦点视差、启动转场、照片屏保与必应每日一图\n- 低内存电视默认走 `SurfaceView` HWC 硬件叠加播放动态壁纸，并加入首页卡片预烘焙缓存，降低滚动掉帧与 GPU 压力\n- Home Guard（开机桌面守护）、桌面天气与首页时间配色自定义等\n\n## 本分支的适配（与上一版一致，未受上游影响）\n\n- 包名保持 `com.xiaopaitech.plauncher.marcotv`：固件按 `enable_launcher_components` 前缀过滤 HOME 候选，官方包名 `com.pilipala.tvhome` 进不了候选\n- `HomeActivity` 别名静态启用（盒子上应用内那条引导走不通）\n- `Ba002BootRelay`：开机 + 每次进程启动抢回前台\n- `Ba002ForegroundWatch`：独立线程轮询\n- 应用内更新源指向本仓库，版本号与上游对齐\n\n## 升级方式\n\n覆盖安装即可，壁纸、卡片与设置都会保留（需同一签名，故必须用本仓库发布的包）：\n\n```bash\nadb install -r MarcoTV-0.26.0-BA002.apk\n```\n\n**升级后必须重跑第 4 层**：`MY_PACKAGE_REPLACED` 会触发系统重校验无障碍服务，第 4 层会被摘掉。\n\n```bash\nadb shell cmd settings put secure enabled_accessibility_services \\\n  \"com.ktcp.aiagent/com.ktcp.tvagent.service.VoiceAccessibilityService:com.xiaopaitech.plauncher.marcotv/com.xiaopaitech.plauncher.marcotv.HomeKeyService\"\nadb shell cmd settings put secure accessibility_enabled 1\n```\n\n前 3 层（HOME 角色、`persist.sys.launcher.mode=custom`、WRITE_SECURE_SETTINGS 授权）不受影响。\n\n## 许可与署名\n\nMarco TV 由 Pilipala 开发（GPL-3.0-only）。本分支保留 `LICENSE` 与 `NOTICE`，\n新增目录同样以 GPL-3.0-only 发布。分发修改版本时须注明修改并提供对应源码。\n"
 }

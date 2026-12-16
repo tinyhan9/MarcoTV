@@ -150,3 +150,40 @@ jobs:
           name: MarcoTV-BA002
           path: dist-ba002/*
           retention-days: 14
+
+  publish:
+    # 只有推 tag 才发版。推分支只出 artifact：同步上游是常规动作，不该每次都动 release。
+    # 发版用仓库自带的 GITHUB_TOKEN，签名私钥始终留在 Actions Secret 里，
+    # 既不落盘到任何机器，也不需要把令牌交给构建机。
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: MarcoTV-BA002
+          path: dist-ba002
+      - name: Publish the signed release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^v','' -replace '-ba002$',''
+          $notes = "ba002/release-notes/$tag.md"
+          $title = "Marco TV $version · 极光盒子 7X（BA002）适配版"
+          if (Test-Path $notes) {
+            gh release create $tag 'dist-ba002/*' --repo $env:GITHUB_REPOSITORY --title $title --notes-file $notes
+          } else {
+            # 没有手写说明时用 GitHub 自动生成的提交说明，保证 tag 不会白发。
+            gh release create $tag 'dist-ba002/*' --repo $env:GITHUB_REPOSITORY --title $title --generate-notes
+          }
+          Write-Host "已发布 $tag"

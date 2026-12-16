@@ -145,6 +145,25 @@ jobs:
           Write-Host "  别名     HomeActivity 已启用"
           Write-Host "  relay    Ba002BootRelay 已就位"
           Write-Host "  HOME     声明唯一"
+      - name: Record the signer fingerprint
+        shell: pwsh
+        run: |
+          # 记下产物实际用的签名指纹，发布环节拿它和 ba002/signer.sha256 比对。
+          # 没有这一道，Secret 没配时 CI 会用一次性开发钥匙出一个「能装但装不上
+          # 覆盖升级」的包：从 release 装到已装过旧版的机器上会因签名不符失败，
+          # 卸载重装则丢掉壁纸和设置，更新链从此断掉。
+          $tc = Get-Content .tools/toolchain.json | ConvertFrom-Json
+          $apksigner = Join-Path $tc.build_tools 'apksigner.bat'
+          $apk = Get-ChildItem dist-ba002/*.apk | Select-Object -First 1
+          if (-not $apk) { Write-Error 'dist-ba002 里没有 APK'; exit 1 }
+          $out = (& $apksigner verify --print-certs $apk.FullName) -join "`n"
+          if ($out -match 'certificate SHA-256 digest: ([0-9a-fA-F]{64})') {
+            $Matches[1].ToLower() | Set-Content dist-ba002/signer.txt -NoNewline -Encoding utf8
+            Write-Host "签名指纹 $($Matches[1].ToLower())"
+          } else {
+            Write-Error '读不到签名指纹'
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: MarcoTV-BA002
@@ -170,6 +189,20 @@ jobs:
         with:
           name: MarcoTV-BA002
           path: dist-ba002
+      - name: Refuse to publish a package signed with the wrong key
+        shell: pwsh
+        run: |
+          # 发版前的最后一道闸：签名指纹必须等于 ba002/signer.sha256 里记的那把。
+          # 只有「和已装旧版同一把钥匙」的包才能覆盖升级；用别的钥匙签出来的包
+          # 装到盒子上不是失败，就是逼用户卸载重装丢掉壁纸和设置。
+          $expected = (Get-Content ba002/signer.sha256 -Raw).Trim().ToLower()
+          $actual = (Get-Content dist-ba002/signer.txt -Raw).Trim().ToLower()
+          if ($actual -ne $expected) {
+            Write-Error "签名指纹不符：期望 $expected，实际 $actual"
+            Write-Error "多半是仓库 Secret BA002_KEYSTORE_BASE64 没配或配错了，请先修好再打 tag"
+            exit 1
+          }
+          Write-Host "签名指纹校验通过 $actual"
       - name: Publish the signed release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -180,10 +213,12 @@ jobs:
           $version = $tag -replace '^v','' -replace '-ba002$',''
           $notes = "ba002/release-notes/$tag.md"
           $title = "Marco TV $version · 极光盒子 7X（BA002）适配版"
+          # 只传 APK 与摘要，signer.txt 是给这道闸用的中间产物，不进 release。
+          $assets = @('dist-ba002/*.apk', 'dist-ba002/*.sha256')
           if (Test-Path $notes) {
-            gh release create $tag 'dist-ba002/*' --repo $env:GITHUB_REPOSITORY --title $title --notes-file $notes
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title $title --notes-file $notes
           } else {
             # 没有手写说明时用 GitHub 自动生成的提交说明，保证 tag 不会白发。
-            gh release create $tag 'dist-ba002/*' --repo $env:GITHUB_REPOSITORY --title $title --generate-notes
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title $title --generate-notes
           }
           Write-Host "已发布 $tag"

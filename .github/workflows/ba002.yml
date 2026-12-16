@@ -215,7 +215,12 @@ jobs:
           $title = "Marco TV $version · 极光盒子 7X（BA002）适配版"
           # 只传 APK 与摘要，signer.txt 是给这道闸用的中间产物，不进 release。
           $assets = @('dist-ba002/*.apk', 'dist-ba002/*.sha256')
-          if (Test-Path $notes) {
+          # 幂等：release 已存在就只覆盖资产，不重新建。这样同一个 tag 在
+          # 「Secret 修好后重签」的场景下可以复跑，不会卡在「release 已存在」。
+          if (gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null) {
+            gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+            Write-Host "已覆盖 $tag 的资产"
+          } elseif (Test-Path $notes) {
             gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title $title --notes-file $notes
           } else {
             # 没有手写说明时用 GitHub 自动生成的提交说明，保证 tag 不会白发。

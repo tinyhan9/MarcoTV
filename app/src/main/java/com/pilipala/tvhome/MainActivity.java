@@ -20,7 +20,6 @@ import java.util.concurrent.*;
 /** A small, offline Android TV launcher. All application artwork comes from installed packages. */
 public final class MainActivity extends Activity {
     CardStore cards;
-    ControlCenter controlCenter;
     NetworkPanel network;
     SettingsNavigator navigator;
     CoverManager cover;
@@ -41,9 +40,49 @@ public final class MainActivity extends Activity {
         return localPreview!=null?localPreview:previewPreferences==null?preferences:previewPreferences;
     }
     boolean canShowUpdateNotice(){
-        return foreground&&!dialogs.open()&&(recents==null||!recents.visible);
+        return foreground&&!dialogs.open()&&(recents==null||!recents.visible)
+                &&(folderOverlay==null||!folderOverlay.isOpen())
+                &&(controlCenter==null||!controlCenter.isOpen());
     }
     RecentApps recents;
+    FolderOverlay folderOverlay;
+    ControlCenter controlCenter;
+    boolean controlCenterEnabled(){
+        return preferences!=null&&preferences.getBoolean("control_center_enabled",true);
+    }
+    boolean launchTransitionEnabled(){
+        return preferences!=null
+                &&preferences.getBoolean(LaunchTransitionModel.PREF_KEY,true)
+                &&PerformanceTier.featuresFor(effectivePerformanceTier()).launchTransitionAllowed;
+    }
+    private int detectedPerformanceTier=PerformanceTier.TIER_QUALITY;
+    private boolean pendingGlesPerformanceProbe;
+    SharedPreferences performanceAutoPrefs(){
+        return PerformanceTier.autoPrefs(this);
+    }
+    int performanceAutoTier(){
+        return detectedPerformanceTier;
+    }
+    int effectivePerformanceTier(){
+        return PerformanceTier.resolveFromPreferences(preferences,performanceAutoPrefs());
+    }
+    void openControlCenter(){
+        if(!controlCenterEnabled()||controlCenter==null||home==null||dialogs.open())return;
+        if(folderOverlay!=null)folderOverlay.closeImmediate();
+        home.resetKeyTrackingState();
+        controlCenter.open(home.captureFocusSnapshot());
+    }
+    void openFolder(Tile folder, RectF anchorRect){
+        if(folder==null||!folder.isFolder()||folderOverlay==null||home==null||dialogs.open())return;
+        if(controlCenter!=null&&controlCenter.isOpen())controlCenter.closeImmediate();
+        folderOverlay.open(folder, anchorRect, () -> {
+            if(home!=null){
+                home.requestFocus();
+                home.describeFocus();
+                home.invalidate();
+            }
+        });
+    }
     private final HomePressTracker homePressTracker=new HomePressTracker();
     String focusAfterLoad;
     NowPlaying playback;
@@ -67,21 +106,42 @@ public final class MainActivity extends Activity {
     private long pendingHomeReturnAt = -1L;
     private boolean lastLiveWallpaperAllowed;
     private boolean liveWallpaperLoggedOnce;
+    private AutoLaunchPolicy.Trigger pendingAutoLaunchTrigger = AutoLaunchPolicy.Trigger.NONE;
+    private Runnable pendingAutoLaunchTask;
+    private boolean desktopSessionActive;
+    private final StabilityGuards.FirstFrameGuard firstFrameGuard = new StabilityGuards.FirstFrameGuard();
+    private Runnable firstFrameWatchdog;
+    private volatile boolean wallpaperFramesAllowed;
+    private enum AppHandoff { NONE, RELEASING, DISPATCHED }
+    private AppHandoff appHandoff = AppHandoff.NONE;
+    private int appLaunchGeneration;
     final Handler handler = new Handler(Looper.getMainLooper());
     final ExecutorService loader = Executors.newSingleThreadExecutor();
     final LatestTaskQueue appReads=new LatestTaskQueue("Marco-apps");
     final LatestTaskQueue wallpaperReads=new LatestTaskQueue("Marco-wallpaper");
+    final ExecutorService slideshowReads=Executors.newSingleThreadExecutor(r->{
+        Thread t=new Thread(r,"Marco-slideshow");
+        t.setDaemon(true);
+        return t;
+    });
     final LatestTaskQueue taskReads=new LatestTaskQueue("Marco-tasks");
     final LatestTaskQueue taskImages=new LatestTaskQueue("Marco-task-images");
     final ExecutorService taskCommands=Executors.newSingleThreadExecutor();
     SharedPreferences preferences;
     DesktopStage stage;
     HomeView home;
+    private final SharedPreferences.OnSharedPreferenceChangeListener appearanceListener =
+            (prefs, key) -> {
+                if (this.home != null && !isDestroyed()) {
+                    this.home.onPreferencesChanged();
+                }
+            };
     WallpaperLibrary wallpaperLibrary;
+    BingWallpaperStore bingWallpapers;
     boolean foreground;
     final HomeSetup.ArrivalGate arrivalGate = new HomeSetup.ArrivalGate();
     private boolean isPanelWindowFocused() {
-        return panels != null && panels.isShowing() && panels.getWindow() != null
+        return panels != null && (panels.isShowing() || panels.isAnimatingClose()) && panels.getWindow() != null
                 && panels.getWindow().getDecorView().hasWindowFocus();
     }
     boolean isDesktopVisible() {
@@ -119,8 +179,20 @@ public final class MainActivity extends Activity {
     };
     private final BroadcastReceiver packageChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            if (intent.getData() != null) ArtworkCache.invalidatePackage(intent.getData().getSchemeSpecificPart());
-            drawer.packagesChanged();
+            if (intent.getData() != null) {
+                String pkg = intent.getData().getSchemeSpecificPart();
+                ArtworkCache.invalidatePackage(pkg);
+                if (Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction())) {
+                    boolean replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false);
+                    if (!replacing && cards != null) {
+                        cards.removeUninstalledMember(pkg);
+                    }
+                    if (AutoLaunchPolicy.clearIfPackageUninstalled(preferences, pkg, replacing)) {
+                        cancelPendingAutoLaunch();
+                        Diagnostics.event("AUTO_LAUNCH_CLEARED_UNINSTALL");
+                    }
+                }
+            }
             SystemIntegration.syncTrackedHomeAfterPackageChange(MainActivity.this);
             loadApplications();
         }
@@ -130,6 +202,7 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         normalizeViewportMetrics();
         arrivalGate.onCreateIntent(getIntent(), getIntent().getBooleanExtra("recent_apps", false), state != null);
+        boolean createExplicitHomeReturn = isExplicitHomeKeyReturn(getIntent());
         captureHomeReturnTrace(getIntent(), "on_create");
         SystemIntegration.clearStandbyWakeReturn(this);
         HomeSetup.markCompatResetIfInterrupted(this);
@@ -139,6 +212,8 @@ public final class MainActivity extends Activity {
         } catch(Exception e){
             Diagnostics.event("RESTORE_ROLLBACK_FAILED");
         }
+        boolean freshInstallForPerf = PerformanceTier.resolveAndPersistFreshInstall(
+                performanceAutoPrefs(), getSharedPreferences("home", MODE_PRIVATE));
         try{
             MenuMigration.apply(this);
         }catch(RuntimeException e){
@@ -146,9 +221,11 @@ public final class MainActivity extends Activity {
         }
         boolean firstInstall=getSharedPreferences("home",0).getAll().isEmpty();
         SystemIntegration.rememberHome(this);
+        SystemIntegration.ensureHomeKeyServiceComponentEnabled(this);
         SystemIntegration.refreshHomeService(this);
         SystemIntegration.startRecovery(this);
         preferences = getSharedPreferences("home", MODE_PRIVATE);
+        preferences.registerOnSharedPreferenceChangeListener(appearanceListener);
         previewPreferences = new PreviewPreferences(preferences);
         if (!preferences.getBoolean("identity_v06", false)) {
             preferences.edit().putBoolean("identity_v06", true).putInt("card_radius", 32).putInt("focus_scale", 16)
@@ -156,11 +233,20 @@ public final class MainActivity extends Activity {
         }
         ambientRequested = getIntent().getBooleanExtra("ambient", false);
         if (!preferences.getBoolean("clock_style_v06", false)) preferences.edit().putBoolean("clock_style_v06",true)
-                .putInt("clock_size",96).putInt("ambient_transition",3).apply();
+                .putInt("clock_size",HomeHierarchyPolicy.DEFAULT_CLOCK_SIZE).putInt("ambient_transition",3).apply();
+        if (!preferences.getBoolean(HomeHierarchyPolicy.CLOCK_SIZE_MIGRATION_KEY, false)) {
+            boolean hasClockSize = preferences.contains("clock_size");
+            int currentClockSize = preferences.getInt("clock_size", HomeHierarchyPolicy.LEGACY_CLOCK_SIZE);
+            SharedPreferences.Editor clockMigration = preferences.edit()
+                    .putBoolean(HomeHierarchyPolicy.CLOCK_SIZE_MIGRATION_KEY, true);
+            if (HomeHierarchyPolicy.shouldMigrateClockSize(false, hasClockSize, currentClockSize)) {
+                clockMigration.putInt("clock_size", HomeHierarchyPolicy.DEFAULT_CLOCK_SIZE);
+            }
+            clockMigration.apply();
+        }
         AmbientIntegration.configure(this);
         cards = new CardStore(this);
         ArtworkCache.configure(this);
-        controlCenter = new ControlCenter(this);
         network = new NetworkPanel(this, this::showDialog);
         navigator = new SettingsNavigator(this);
         cover = new CoverManager(this);
@@ -178,8 +264,14 @@ public final class MainActivity extends Activity {
         if (state != null) cover.pendingId = state.getString("pending_cover");
         fullscreen();
         wallpaperLibrary = new WallpaperLibrary(this);
+        bingWallpapers = new BingWallpaperStore(this);
+        detectedPerformanceTier = PerformanceTier.readCachedOrInitialFallback(this, freshInstallForPerf);
+        pendingGlesPerformanceProbe = PerformanceTier.shouldProbeHardwareAutoTier(performanceAutoPrefs(), freshInstallForPerf);
         home = new HomeView(this);
+        home.setFirstFrameListener(this::onHomeFirstFrameDrawn);
         stage = new DesktopStage(this, home);
+        folderOverlay = stage.folderOverlay;
+        controlCenter = stage.controlCenter;
         setContentView(stage);
         phone = new PhoneManager(this);
         cast = new CastManager(this);
@@ -200,6 +292,7 @@ public final class MainActivity extends Activity {
         receiverRegistered = true;
         if(getIntent().hasCategory(Intent.CATEGORY_HOME)&&recents.enabled())homePressTracker.press(SystemClock.elapsedRealtime(),preferences.getInt("recent_double_ms",
                 400));
+        stageAutoLaunchTrigger(getIntent(), false, createExplicitHomeReturn);
         if(getIntent().getBooleanExtra("recent_apps",false))handler.post(recents::show);
         SharedPreferences onboardingPrefs=getSharedPreferences("onboarding",0);
         boolean recentLaunch=getIntent().getBooleanExtra("recent_apps",false);
@@ -266,6 +359,7 @@ public final class MainActivity extends Activity {
         Diagnostics.foreground(true);
         fullscreen();
         TaskBridgeClient.sync(this);
+        LocalHomeAuthorizer.ensureBridgeSilentAsync(this);
         if(getIntent().getBooleanExtra("wake_recovery",false)){
             getIntent().removeExtra("wake_recovery");
             Diagnostics.event("WAKE_HOME_RESTORED");
@@ -276,6 +370,7 @@ public final class MainActivity extends Activity {
             home.requestFocus();
         }
         if (home != null) {
+            home.cancelLaunchTransition();
             if(dialogs.active()==null&&!ambientRequested)home.enter();
             else home.animateFocus();
             home.invalidate();
@@ -288,9 +383,14 @@ public final class MainActivity extends Activity {
             home.setIdle(true);
         }
         dialogs.resume();
+        if (stage != null && home != null && StabilityGuards.shouldCoverWithPosterOnTransition(
+                stage.liveWallpaper.hasVideo(), false, stage.liveWallpaper.isVideoReady())) {
+            home.coverWithPosterImmediately();
+        }
         syncLiveWallpaper();
+        armFirstFrameWatchdog();
         if(network!=null)network.resume();
-        if(controlCenter!=null)controlCenter.resume();
+        if(controlCenter!=null)controlCenter.resumeStatus();
         if(cast!=null)cast.resume();
         if(playback!=null)playback.refresh();
         if(home!=null&&!home.rows.isEmpty())sortCurrentApps();
@@ -299,8 +399,10 @@ public final class MainActivity extends Activity {
             if(home!=null)home.setWeather(weather.current());
             weather.refresh(false);
         }
+        maybeRefreshBingWallpaper();
         if(defaultHome!=null)defaultHome.resumed();
         FeedbackPanel.maybeOffer(this);
+        schedulePendingAutoLaunch();
         if (pendingHomeReturnAt >= 0L) {
             long now = SystemClock.elapsedRealtime();
             android.util.Log.i("MarcoTVSystem", "HOME_TRACE focus=resumed source=" + pendingHomeReturnSource
@@ -347,45 +449,77 @@ public final class MainActivity extends Activity {
             }
             if (foreground) {
                 fullscreen();
-                syncLiveWallpaper();
+                if (firstFrameWatchdog == null) armFirstFrameWatchdog();
+                if (weather != null && weather.enabled() && weather.current() == null) {
+                    weather.refresh(false);
+                }
             }
         }
+        syncLiveWallpaper();
     }
 
     @Override protected void onPause() {
+        foreground = false;
+        desktopSessionActive = true;
+        appLaunchGeneration++;
+        appHandoff = AppHandoff.NONE;
+        cancelFirstFrameWatchdog();
+        cancelPendingAutoLaunch();
+        arrivalGate.onPause();
+        if (stage != null && home != null && StabilityGuards.shouldCoverWithPosterOnTransition(
+                stage.liveWallpaper.hasVideo(), true, stage.liveWallpaper.isVideoReady())) {
+            home.coverWithPosterImmediately();
+        }
+        syncLiveWallpaper();
         if(phone!=null)phone.clearPreview();
         if(updates!=null)updates.pause();
         if(network!=null)network.pause();
-        if(controlCenter!=null)controlCenter.pause();
-        foreground = false;
-        arrivalGate.onPause();
-        syncLiveWallpaper();
+        if(controlCenter!=null)controlCenter.pauseStatus();
         if(cast!=null)cast.pause();
         Diagnostics.foreground(false);
         if(playback!=null)playback.stop();
         handler.removeCallbacks(clock);
         screensaver.pause();
         if(recents!=null)recents.stop();
+        if(folderOverlay!=null)folderOverlay.closeImmediate();
+        if(controlCenter!=null)controlCenter.closeImmediate();
         if (home != null) {
-            home.stopMotion();
+            home.resetKeyTrackingState();
+            home.mover.reset();
+            home.stopMotion(true);
             if (home.fade != null) home.fade.cancel();
             if(home.previewFade!=null)home.previewFade.cancel();
         }
         super.onPause();
     }
 
+    @Override protected void onStop() {
+        if (home != null) home.cancelLaunchTransition();
+        super.onStop();
+    }
+
     @Override public void onLowMemory() {
         super.onLowMemory();
         Diagnostics.event("MEMORY_PRESSURE");
         ArtworkCache.clear();
+        InputIconDrawable.clearTileCache();
+        if (home != null) home.clearBannerCache();
     }
 
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= TRIM_MEMORY_BACKGROUND) ArtworkCache.clear();
+        if (level >= TRIM_MEMORY_BACKGROUND) {
+            ArtworkCache.clear();
+            InputIconDrawable.clearTileCache();
+            if (home != null) home.clearBannerCache();
+        }
     }
 
     @Override protected void onDestroy() {
+        foreground = false;
+        wallpaperFramesAllowed = false;
+        appLaunchGeneration++;
+        cancelFirstFrameWatchdog();
         arrivalGate.onDestroy();
         if(defaultHome!=null)defaultHome.destroy();
         if(cast!=null)cast.destroy();
@@ -398,31 +532,41 @@ public final class MainActivity extends Activity {
             unregisterReceiver(playbackAccess);
         }
         closeMenus(false);
+        if (drawer != null) drawer.clearLowRamFallback();
         if(recents!=null&&home!=null)recents.close();
         appReads.close();
         wallpaperReads.close();
+        slideshowReads.shutdownNow();
         taskReads.close();
         taskImages.close();
         taskCommands.shutdownNow();
+        if (bingWallpapers != null) bingWallpapers.shutdown();
         loader.shutdownNow();
         if (receiverRegistered) {
             unregisterReceiver(packageChanges);
             unregisterReceiver(timeChanges);
         }
+        if (preferences != null) preferences.unregisterOnSharedPreferenceChangeListener(appearanceListener);
         if(weather!=null)weather.destroy();
         super.onDestroy();
     }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        appLaunchGeneration++;
+        appHandoff = AppHandoff.NONE;
         setIntent(intent);
         boolean recent=intent.getBooleanExtra("recent_apps",false);
         if(!intent.getBooleanExtra("home_press_handled",false)&&intent.hasCategory(Intent.CATEGORY_HOME)&&recents.enabled())recent=homePressTracker.press(SystemClock.elapsedRealtime(),
                 preferences.getInt("recent_double_ms",400));
         else if(!intent.hasCategory(Intent.CATEGORY_HOME))homePressTracker.reset();
         arrivalGate.onNewIntent(intent, recent);
+        boolean newIntentExplicitHomeReturn = isExplicitHomeKeyReturn(intent);
         captureHomeReturnTrace(intent, "new_intent");
+        stageAutoLaunchTrigger(intent, true, newIntentExplicitHomeReturn);
         recents.close();
+        if(folderOverlay!=null)folderOverlay.closeImmediate();
+        if(controlCenter!=null)controlCenter.closeImmediate();
         if(cast!=null&&cast.isPlaying())cast.stopPlayback();
         closeMenus();
         ambientRequested = intent.getBooleanExtra("ambient", false);
@@ -435,6 +579,7 @@ public final class MainActivity extends Activity {
             }
         }
         if(recent)recents.show();
+        syncLiveWallpaper();
     }
 
     void armIdle() {
@@ -449,27 +594,149 @@ public final class MainActivity extends Activity {
         wallpapers.load();
     }
 
+    void maybeRefreshBingWallpaper() {
+        if (bingWallpapers == null || preferences == null) return;
+        if (!BingWallpaperPolicy.UNIFIED_ID.equals(preferences.getString("wallpaper_id", ""))) return;
+        if (!bingWallpapers.canFetchNow()) return;
+        bingWallpapers.refreshAsync(MainActivity.this, res -> {
+            if (res.updated && !isDestroyed()) {
+                handler.post(MainActivity.this::loadWallpaper);
+            }
+        });
+    }
+
+    int wallpaperGeneration() {
+        return wallpapers.currentGeneration();
+    }
+
+    void onWallpaperGenerationChanged(int generation) {
+        if (controlCenter != null) controlCenter.onWallpaperGenerationChanged(generation);
+        if (drawer != null) drawer.notifyWallpaperChanged(generation);
+    }
+
+    private void onHomeFirstFrameDrawn() {
+        firstFrameGuard.markFirstFrameDrawn();
+        cancelFirstFrameWatchdog();
+        if (pendingGlesPerformanceProbe) {
+            pendingGlesPerformanceProbe = false;
+            Runnable startProbe = () -> {
+                if (isDestroyed()) return;
+                loader.execute(() -> {
+                    String renderer = PerformanceTier.probeGlesRenderer();
+                    int detected = PerformanceTier.detectAndPersistFirstLaunch(MainActivity.this, renderer);
+                    handler.post(() -> {
+                        detectedPerformanceTier = detected;
+                        if (!isDestroyed() && home != null) {
+                            home.onPreferencesChanged();
+                        }
+                    });
+                });
+            };
+            if (home != null) home.post(startProbe);
+            else handler.post(startProbe);
+        }
+    }
+
+    private void cancelFirstFrameWatchdog() {
+        if (firstFrameWatchdog != null) {
+            handler.removeCallbacks(firstFrameWatchdog);
+            firstFrameWatchdog = null;
+        }
+    }
+
+    private boolean isScreenInteractive() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm == null) return true;
+        try {
+            return pm.isInteractive();
+        } catch (RuntimeException ignored) {
+            return true;
+        }
+    }
+
+    private void armFirstFrameWatchdog() {
+        cancelFirstFrameWatchdog();
+        if (!firstFrameGuard.shouldArmWatchdog(isScreenInteractive())) return;
+        firstFrameWatchdog = () -> {
+            firstFrameWatchdog = null;
+            SharedPreferences guardPrefs = getSharedPreferences(StabilityGuards.PREFS_NAME, MODE_PRIVATE);
+            String bootKey = HomeSetup.currentBootRoundKey(this);
+            String lastBoot = guardPrefs.getString(StabilityGuards.KEY_LAST_RECREATE_BOOT, "");
+            StabilityGuards.TimeoutAction action = firstFrameGuard.evaluateTimeout(
+                    foreground, isScreenInteractive(), isFinishing(), isDestroyed(), bootKey, lastBoot);
+            if (action == StabilityGuards.TimeoutAction.NONE) return;
+            Diagnostics.event(StabilityGuards.DIAG_COLD_START_FIRST_FRAME_TIMEOUT);
+            if (action == StabilityGuards.TimeoutAction.LOG_AND_RECREATE) {
+                guardPrefs.edit().putString(StabilityGuards.KEY_LAST_RECREATE_BOOT,
+                        StabilityGuards.normalizeBootKey(bootKey)).apply();
+                Diagnostics.event(StabilityGuards.DIAG_COLD_START_RECREATE);
+                recreate();
+            }
+        };
+        handler.postDelayed(firstFrameWatchdog, StabilityGuards.FIRST_FRAME_TIMEOUT_MS);
+    }
+
     void syncLiveWallpaper() {
         if (stage == null) return;
         boolean opaqueDialog = dialogs.isOpaqueFullscreen();
         boolean animatingClose = panels != null && panels.isAnimatingClose();
         boolean castPlaying = cast != null && cast.isPlaying();
-        boolean allow = foreground
+        boolean desktopFocused = hasWindowFocus() || isPanelWindowFocused();
+        if (!desktopFocused && appHandoff == AppHandoff.DISPATCHED) appHandoff = AppHandoff.NONE;
+        wallpaperFramesAllowed = foreground && desktopFocused && appHandoff == AppHandoff.NONE
                 && !isDestroyed()
                 && !isFinishing()
                 && !screensaver.sleepReleased
-                && !castPlaying
-                && !opaqueDialog
-                && !animatingClose;
+                && !castPlaying;
+        boolean allow = wallpaperFramesAllowed && !opaqueDialog && !animatingClose;
         if (stage.liveWallpaper.hasVideo() && (!liveWallpaperLoggedOnce || allow != lastLiveWallpaperAllowed)) {
             liveWallpaperLoggedOnce = true;
             lastLiveWallpaperAllowed = allow;
             android.util.Log.i("MarcoTV", "Live wallpaper sync allow=" + allow
-                    + " fg=" + foreground + " sleepReleased=" + screensaver.sleepReleased
+                    + " fg=" + foreground + " focused=" + desktopFocused + " handoff=" + appHandoff
+                    + " sleepReleased=" + screensaver.sleepReleased
                     + " cast=" + castPlaying + " opaqueDialog=" + opaqueDialog
                     + " closingPanel=" + animatingClose);
         }
+        stage.liveWallpaper.setPreferHardwareOverlay(effectivePerformanceTier() != PerformanceTier.TIER_QUALITY);
+        wallpapers.setVisible(wallpaperFramesAllowed);
         stage.liveWallpaper.setActive(allow);
+    }
+
+    boolean canDecodeWallpaperFrames() {
+        return wallpaperFramesAllowed;
+    }
+
+    interface AppLaunch {
+        void start(AppLaunchResult result);
+    }
+
+    interface AppLaunchResult {
+        void finished(boolean dispatched);
+    }
+
+    // Tile launches, media-session intents and recent-task switches all share the decoder handoff.
+    void launchAfterWallpaperRelease(AppLaunch launch) {
+        final int request = ++appLaunchGeneration;
+        appHandoff = AppHandoff.RELEASING;
+        syncLiveWallpaper();
+        stage.liveWallpaper.afterPlayerReleased(() ->
+                wallpaperLibrary.afterFrameReadersReleased(() -> dispatchAppLaunch(request, launch)));
+    }
+
+    private void dispatchAppLaunch(int request, AppLaunch launch) {
+        if (request != appLaunchGeneration) return;
+        if (!foreground || isFinishing() || isDestroyed() || !(hasWindowFocus() || isPanelWindowFocused())) {
+            if (home != null) home.cancelLaunchTransition();
+            appHandoff = AppHandoff.NONE;
+            syncLiveWallpaper();
+            return;
+        }
+        launch.start(dispatched -> {
+            if (request != appLaunchGeneration) return;
+            appHandoff = dispatched ? AppHandoff.DISPATCHED : AppHandoff.NONE;
+            syncLiveWallpaper();
+        });
     }
 
     void loadApplications() {
@@ -485,16 +752,182 @@ public final class MainActivity extends Activity {
         HomeSetup.endNativeBootCover(this);
     }
 
+    private SharedPreferences autoLaunchStatePrefs() {
+        return getSharedPreferences("auto_launch_state", MODE_PRIVATE);
+    }
+
+    private static boolean isExplicitHomeKeyReturn(Intent intent) {
+        if (intent == null) return false;
+        if (intent.getBooleanExtra("home_press_handled", false)) return true;
+        String source = intent.getStringExtra("home_return_source");
+        return source != null && !source.isEmpty() && !"native_home".equals(source);
+    }
+
+    private void stageAutoLaunchTrigger(Intent intent, boolean fromNewIntent, boolean explicitHomeReturn) {
+        if (intent == null) return;
+        if (intent.getBooleanExtra("recent_apps", false) || intent.getBooleanExtra("ambient", false)) {
+            cancelPendingAutoLaunch();
+            return;
+        }
+        long elapsed = SystemClock.elapsedRealtime();
+        String bootRound = HomeSetup.currentBootRoundKey(this);
+        if (intent.getBooleanExtra(AutoLaunchPolicy.EXTRA_BOOT_LAUNCH, false)) {
+            intent.removeExtra(AutoLaunchPolicy.EXTRA_BOOT_LAUNCH);
+            if (AutoLaunchPolicy.consumeBootLaunchExtra(autoLaunchStatePrefs(), bootRound, elapsed)) {
+                pendingAutoLaunchTrigger = AutoLaunchPolicy.Trigger.BOOT;
+            }
+            return;
+        }
+        if (intent.getBooleanExtra(AutoLaunchPolicy.EXTRA_WAKE_LAUNCH, false)) {
+            pendingAutoLaunchTrigger = AutoLaunchPolicy.Trigger.WAKE;
+            return;
+        }
+        if (Intent.ACTION_MAIN.equals(intent.getAction()) && intent.hasCategory(Intent.CATEGORY_HOME)) {
+            boolean ordinaryHome = fromNewIntent || explicitHomeReturn || desktopSessionActive;
+            if (AutoLaunchPolicy.consumePendingBoot(autoLaunchStatePrefs(), bootRound, elapsed, ordinaryHome)) {
+                pendingAutoLaunchTrigger = AutoLaunchPolicy.Trigger.BOOT;
+            }
+        }
+    }
+
+    private void cancelPendingAutoLaunch() {
+        pendingAutoLaunchTrigger = AutoLaunchPolicy.Trigger.NONE;
+        if (pendingAutoLaunchTask != null) {
+            handler.removeCallbacks(pendingAutoLaunchTask);
+            pendingAutoLaunchTask = null;
+        }
+    }
+
+    private void schedulePendingAutoLaunch() {
+        final AutoLaunchPolicy.Trigger trigger = pendingAutoLaunchTrigger;
+        if (trigger == AutoLaunchPolicy.Trigger.NONE) return;
+        pendingAutoLaunchTrigger = AutoLaunchPolicy.Trigger.NONE;
+        if (pendingAutoLaunchTask != null) {
+            handler.removeCallbacks(pendingAutoLaunchTask);
+            pendingAutoLaunchTask = null;
+        }
+        final AutoLaunchPolicy.Target target = AutoLaunchPolicy.read(preferences);
+        boolean wakeOn = preferences != null && preferences.getBoolean("recent_wake", true);
+        if (!AutoLaunchPolicy.shouldLaunch(target, trigger, wakeOn, foreground, dialogs.open(),
+                controlCenter != null && controlCenter.isOpen(),
+                recents != null && recents.visible, ambientRequested)) {
+            return;
+        }
+        Runnable fire = () -> {
+            pendingAutoLaunchTask = null;
+            executeAutoLaunch(trigger);
+        };
+        pendingAutoLaunchTask = fire;
+        Runnable armDelay = () -> {
+            if (pendingAutoLaunchTask == fire && foreground && !isDestroyed()) {
+                handler.postDelayed(fire, AutoLaunchPolicy.DELAY_MS);
+            }
+        };
+        if (home != null) home.post(armDelay);
+        else handler.post(armDelay);
+    }
+
+    private void executeAutoLaunch(AutoLaunchPolicy.Trigger trigger) {
+        AutoLaunchPolicy.Target target = AutoLaunchPolicy.read(preferences);
+        boolean wakeOn = preferences != null && preferences.getBoolean("recent_wake", true);
+        if (!AutoLaunchPolicy.shouldLaunch(target, trigger, wakeOn, foreground, dialogs.open(),
+                controlCenter != null && controlCenter.isOpen(),
+                recents != null && recents.visible, ambientRequested)) {
+            return;
+        }
+        Tile matched = null;
+        for (Tile t : allTiles) {
+            if (t != null && target.id.equals(t.id)) {
+                matched = t;
+                break;
+            }
+        }
+        if (matched == null) {
+            if (target.kind == AutoLaunchPolicy.KIND_APP) {
+                String pkg = AutoLaunchPolicy.packageNameOf(target.id);
+                try {
+                    getPackageManager().getApplicationInfo(pkg, 0);
+                } catch (PackageManager.NameNotFoundException missing) {
+                    AutoLaunchPolicy.clear(preferences);
+                    Diagnostics.event("AUTO_LAUNCH_CLEARED_MISSING");
+                    return;
+                } catch (RuntimeException ignored) {}
+                Intent fallback = getPackageManager().getLaunchIntentForPackage(pkg);
+                if (fallback == null) return;
+                matched = new Tile();
+                matched.id = target.id;
+                matched.label = target.displayLabel();
+                matched.kind = AutoLaunchPolicy.KIND_APP;
+                matched.intent = fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            } else {
+                matched = new Tile();
+                matched.id = target.id;
+                matched.label = target.displayLabel();
+                matched.kind = AutoLaunchPolicy.KIND_INPUT;
+                String[] fallbackComp = InputSourcePolicy.parseFallbackComponent(target.id);
+                if (fallbackComp != null) {
+                    matched.intent = new Intent(Intent.ACTION_MAIN)
+                            .setComponent(new ComponentName(fallbackComp[0], fallbackComp[1]))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                } else {
+                    matched.intent = new Intent(Intent.ACTION_VIEW, TvContract.buildChannelUriForPassthroughInput(target.id))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+            }
+        }
+        Diagnostics.event("AUTO_LAUNCH_TRIGGERED");
+        startTileActivity(matched, false);
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (pendingAutoLaunchTask != null && event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+            cancelPendingAutoLaunch();
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
     void launch(Tile tile) {
+        if (tile == null) return;
+        if (tile.isFolder()) {
+            openFolder(tile, home != null ? home.focusedTileScreenRect() : null);
+            return;
+        }
+        if (tile.intent == null) return;
         HomeSetup.endNativeBootCover(this);
-        try {
-            startActivity(tile.intent);
-            if(tile.kind==0)AppOrder.opened(preferences,tile.id);
+        boolean animateFromHome = launchTransitionEnabled()
+                && home != null
+                && foreground
+                && !dialogs.open()
+                && (recents == null || !recents.visible)
+                && (controlCenter == null || !controlCenter.isOpen())
+                && home.isFocusedHomeTile(tile);
+        if (animateFromHome && home.beginLaunchTransition(tile, () -> startTileActivity(tile, true))) {
+            return;
         }
-        catch (ActivityNotFoundException | SecurityException ex) {
-            Diagnostics.event("APP_OPEN_FAILED");
-            toast("暂时无法打开「" + tile.label + "」");
+        startTileActivity(tile, false);
+    }
+
+    private void startTileActivity(Tile tile, boolean fromLaunchTransition) {
+        HomeSetup.endNativeBootCover(this);
+        if (stage != null && home != null && StabilityGuards.shouldCoverWithPosterOnTransition(
+                stage.liveWallpaper.hasVideo(), true, stage.liveWallpaper.isVideoReady())) {
+            home.coverWithPosterImmediately();
         }
+        launchAfterWallpaperRelease(done -> {
+            boolean dispatched = false;
+            try {
+                startActivity(tile.intent);
+                dispatched = true;
+                if (fromLaunchTransition) overridePendingTransition(0, 0);
+                if(tile.kind==0)AppOrder.opened(preferences,tile.id);
+            } catch (ActivityNotFoundException | SecurityException ex) {
+                if (home != null) home.cancelLaunchTransition();
+                Diagnostics.event("APP_OPEN_FAILED");
+                toast("暂时无法打开「" + tile.label + "」");
+            } finally {
+                done.finished(dispatched);
+            }
+        });
     }
 
     // Entry points used by HomeView; the panels live in SettingsNavigator.
@@ -521,6 +954,10 @@ public final class MainActivity extends Activity {
     void showDialog(TvDialog dialog) {
         dialogs.show(dialog);
     }
+
+    DefaultHomePanel.DashboardSurface createDefaultHomeDashboard(DefaultHomePanel panel) {
+        return new DefaultHomeSetupView(this, panel);
+    }
     boolean isPage(String id){
         return dialogs.isPage(id);
     }
@@ -534,6 +971,8 @@ public final class MainActivity extends Activity {
         menuEpoch++;
         if(panels!=null)panels.close();
         dialogs.close();
+        if(folderOverlay!=null)folderOverlay.closeImmediate();
+        if(controlCenter!=null)controlCenter.closeImmediate();
         if(home!=null)home.preview(null);
     }
 

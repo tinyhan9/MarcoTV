@@ -15,6 +15,7 @@ final class HomeShellSetup {
     private final Shell shell;
     private final int user;
     private String tool;
+    private Boolean supportsRoleHome;
     private boolean authenticated;
 
     HomeShellSetup(Shell shell, int user) {
@@ -39,15 +40,33 @@ final class HomeShellSetup {
     boolean selectHome(String component) throws Exception {
         if (!authenticated) throw new IOException("Authorization required");
         if (!validComponent(component)) throw new IllegalArgumentException("HOME component");
+        boolean issued = false;
+        // Probe Android 10+ HOME Role command (used by Aerial / HaloTV on modern Android TVs).
+        if (supportsRoleHome == null) {
+            String roleHelp = null;
+            try { roleHelp = shell.run("cmd role help"); } catch (Exception ignored) { }
+            supportsRoleHome = supportsRoleAddHolder(roleHelp);
+        }
+        if (Boolean.TRUE.equals(supportsRoleHome)) {
+            String pkg = packageFromComponent(component);
+            if (!pkg.isEmpty()) {
+                try {
+                    shell.run("cmd role add-role-holder --user " + user + " android.app.role.HOME '" + pkg + "'");
+                    issued = true;
+                } catch (Exception ignored) { }
+            }
+        }
         // Probe the actual firmware rather than assuming every device of a brand is alike.
         if (tool == null) {
             if (supports(shell.run("cmd package help"))) tool = "cmd package";
             else if (supports(shell.run("pm help"))) tool = "pm";
             else tool = "";
         }
-        if (tool.length() == 0) return false;
-        shell.run(tool + " set-home-activity --user " + user + " '" + component + "'");
-        return true; // Issued, NOT verified. Caller must read actual system state.
+        if (tool.length() > 0) {
+            shell.run(tool + " set-home-activity --user " + user + " '" + component + "'");
+            issued = true;
+        }
+        return issued; // Issued, NOT verified. Caller must read actual system state.
     }
 
     /** Standard-only experimental flow: disables an allowlisted OEM launcher package for the current user. */
@@ -97,6 +116,17 @@ final class HomeShellSetup {
     static boolean supports(String help) {
         return help != null && java.util.regex.Pattern.compile("(?m)^\\s*set-home-activity(?:\\s|$)")
                 .matcher(help).find();
+    }
+
+    static boolean supportsRoleAddHolder(String help) {
+        return help != null && java.util.regex.Pattern.compile("(?m)^\\s*add-role-holder(?:\\s|$)")
+                .matcher(help).find();
+    }
+
+    static String packageFromComponent(String component) {
+        if (!validComponent(component)) return "";
+        int slash = component.indexOf('/');
+        return slash > 0 ? component.substring(0, slash) : "";
     }
 
     static boolean validComponent(String name) {
@@ -253,6 +283,53 @@ final class HomeShellSetup {
                 + "else CLASSPATH='" + apkPath + "' " + args + " & fi; "
                 + "sleep 0.2 2>/dev/null || sleep 1");
         return probe.status;
+    }
+
+    static final String AOT_COMPILE_COMMAND = "cmd package compile -m speed -f com.pilipala.tvhome";
+
+    enum CompileOutcome { COMPLETED, UNSUPPORTED, UNCONFIRMED, FAILED }
+
+    CompileOutcome compileSpeed(int sdkInt) {
+        if (sdkInt > 0 && sdkInt < 24) return CompileOutcome.UNSUPPORTED;
+        if (!authenticated) return CompileOutcome.FAILED;
+        try {
+            return classifyCompileOutput(sdkInt, shell.run(AOT_COMPILE_COMMAND));
+        } catch (java.net.SocketTimeoutException timeout) {
+            return CompileOutcome.UNCONFIRMED;
+        } catch (Exception e) {
+            for (Throwable cur = e; cur != null; cur = cur.getCause()) {
+                if (cur instanceof java.net.SocketTimeoutException) {
+                    return CompileOutcome.UNCONFIRMED;
+                }
+            }
+            return CompileOutcome.FAILED;
+        }
+    }
+
+    static CompileOutcome classifyCompileOutput(int sdkInt, String output) {
+        if (sdkInt > 0 && sdkInt < 24) return CompileOutcome.UNSUPPORTED;
+        String text = output == null ? "" : output.trim().toLowerCase(Locale.ROOT);
+        if (text.contains("cmd: not found")
+                || text.contains("cmd: inaccessible")
+                || text.contains("inaccessible or not found")
+                || text.contains("unknown command")
+                || text.contains("can't find service")
+                || text.contains("no service")
+                || text.contains("not supported")) {
+            return CompileOutcome.UNSUPPORTED;
+        }
+        if (text.contains("success")) return CompileOutcome.COMPLETED;
+        if (text.isEmpty()
+                || text.contains("failure")
+                || text.contains("error")
+                || text.contains("exception")
+                || text.contains("permission")
+                || text.contains("denied")
+                || text.contains("failed")
+                || text.contains("usage:")) {
+            return CompileOutcome.FAILED;
+        }
+        return CompileOutcome.FAILED;
     }
 
     static String brand(String manufacturer, String brand) {

@@ -13,6 +13,76 @@ import java.util.concurrent.*;
 /** Explicit local-only setup. No arbitrary commands, boot ADB reconnect or OEM guesses. */
 final class LocalHomeAuthorizer {
     interface Result { void complete(String text); }
+    interface ProgressListener { void onProgress(int step, int total, String message); }
+    interface Sleeper { void sleep(long millis) throws InterruptedException; }
+    static volatile Sleeper testSleeper;
+    private static final java.util.concurrent.atomic.AtomicBoolean silentReviveInFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile long lastSilentReviveAttemptMs = -60000L;
+    private static final ExecutorService silentReviveWorker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "Marco-bridge-revive");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /**
+     * Silently starts or upgrades the local Shell TaskBridge after a cold reboot or app update
+     * ONLY when an already-trusted local ADB key exists and local ADB was previously authorized
+     * by the user. Never generates keys or triggers a system authorization dialog.
+     */
+    static void ensureBridgeSilentAsync(Context context) {
+        ensureBridgeSilentAsync(context, false);
+    }
+
+    static void ensureBridgeSilentAsync(Context context, final boolean fromBoot) {
+        if (context == null) return;
+        final Context app = context.getApplicationContext();
+        if (SystemIntegration.bridgeHomeGuardActive() || HomeSetup.paused(app) || SystemIntegration.homeIsOurs(app)) return;
+        if (!HomeSetup.prefs(app).getBoolean("home_compat", false)
+                || HomeSetup.prefs(app).getBoolean("setup_accessibility_pending", false)) return;
+        if (SystemIntegration.guardMode(app) == HomeSetupPolicy.GuardMode.NATIVE_KEYS_ONLY) return;
+        if (HomeKeyService.connected) return;
+        final File folder = new File(app.getNoBackupFilesDir(), "home-setup");
+        if (!LocalAdbWire.hasKey(folder) || !AotCompiler.isLocalAdbAuthorized(app)) return;
+        final String apkPath = SystemIntegration.apkPath(app);
+        if (!HomeShellSetup.validApkPath(apkPath)) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!fromBoot && now - lastSilentReviveAttemptMs < 30000L) return;
+        if (!silentReviveInFlight.compareAndSet(false, true)) return;
+        final long[] retryDelaysMs = fromBoot ? new long[]{0L, 3000L, 6000L, 10000L} : new long[]{0L};
+        silentReviveWorker.execute(() -> {
+            boolean launched = false;
+            try {
+                java.security.KeyPair key = LocalAdbWire.loadExistingKey(folder);
+                for (int attempt = 0; attempt < retryDelaysMs.length; attempt++) {
+                    if (retryDelaysMs[attempt] > 0L) sleepMs(retryDelaysMs[attempt]);
+                    if (SystemIntegration.bridgeHomeGuardActive() || HomeSetup.paused(app)
+                            || SystemIntegration.homeIsOurs(app) || HomeKeyService.connected) {
+                        launched = true;
+                        break;
+                    }
+                    LocalAdbWire wire = null;
+                    try {
+                        wire = new LocalAdbWire();
+                        wire.connectSilent("127.0.0.1", 5555, key);
+                        HomeShellSetup shell = new HomeShellSetup(wire::shell, android.os.Process.myUid() / 100000);
+                        shell.authenticate();
+                        shell.startTaskBridge(apkPath, android.os.Process.myUid());
+                        HomeSetup.markBridgeGuardEnrolled(app);
+                        Diagnostics.event("BRIDGE_SILENT_REVIVE_LAUNCHED");
+                        launched = true;
+                        break;
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (wire != null) wire.close();
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (!launched) lastSilentReviveAttemptMs = SystemClock.elapsedRealtime();
+                silentReviveInFlight.set(false);
+            }
+        });
+    }
     private final Context context;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -51,8 +121,15 @@ final class LocalHomeAuthorizer {
         this.oemAllowlist = oemAllowlist == null ? OemLauncherExperimentPolicy.VERIFIED_ALLOWLIST : oemAllowlist;
     }
 
-    void start(Result callback) { start(false, callback); }
-    void restore(Result callback) { start(true, callback); }
+    void start(Result callback) { start(false, false, null, callback); }
+    void start(ProgressListener progress, Result callback) { start(false, false, progress, callback); }
+    void rebindGuardLocal(ProgressListener progress, Result callback) { start(false, true, progress, callback); }
+    void restore(Result callback) { start(true, false, null, callback); }
+
+    private void notifyProgress(ProgressListener listener, int step, int total, String message) {
+        if (listener == null || cancelled) return;
+        main.post(() -> { if (!cancelled) listener.onProgress(step, total, message); });
+    }
 
     /** Standard-only experimental flow, never invoked by start() or automatic fallback. */
     void disableOemExperiment(Result callback) { runOemExperiment(false, callback); }
@@ -75,6 +152,7 @@ final class LocalHomeAuthorizer {
                     return w.shell(command);
                 }, userId);
                 commands.authenticate();
+                AotCompiler.markLocalAdbAuthorized(context);
                 return commands;
             }
             @Override public void close() {
@@ -115,6 +193,7 @@ final class LocalHomeAuthorizer {
                     return output;
                 }, userId);
                 commands.authenticate();
+                AotCompiler.markLocalAdbAuthorized(context);
                 return commands;
             }
             @Override public void close() {
@@ -240,6 +319,12 @@ final class LocalHomeAuthorizer {
         });
     }
 
+    private static void sleepMs(long millis) throws InterruptedException {
+        Sleeper custom = testSleeper;
+        if (custom != null) custom.sleep(millis);
+        else Thread.sleep(millis);
+    }
+
     private void check() throws IOException {
         if (SystemClock.elapsedRealtime() >= deadline) expired = true;
         if (cancelled || expired)
@@ -253,22 +338,26 @@ final class LocalHomeAuthorizer {
         catch (Exception e) { task.cancel(false); throw e; }
     }
 
-    private void start(boolean restore, Result callback) {
+    private void start(boolean restore, boolean forceLocalGuardOnly, ProgressListener progress, Result callback) {
         deadline = SystemClock.elapsedRealtime() + 90000;
         main.postDelayed(timeout, 90000);
         worker.execute(() -> {
             String result;
             try {
                 check();
-                // Existing authorization can configure the restricted edition without ADB.
+                // Existing authorization can configure the restricted edition or local guard repair without ADB.
                 boolean unavailableRecordedTarget = restore && onMain(this::hasUnavailableRecordedTarget);
                 if (unavailableRecordedTarget) {
                     result = onMain(this::unavailableRecordedTargetResult);
                 } else {
                     boolean localOnly = onMain(() -> restore ? canRestoreLocally()
-                            : BuildEdition.RESTRICTED && SystemIntegration.authorized(context));
-                    if (localOnly) result = restore ? onMain(this::restoreLocalResult) : "使用已有系统设置权限。\n" + finishSetup();
-                    else {
+                            : (BuildEdition.RESTRICTED || forceLocalGuardOnly)
+                                    && (SystemIntegration.authorized(context) || SystemIntegration.bridgeHomeGuardSupported()));
+                    if (localOnly) {
+                        if (!restore) notifyProgress(progress, 1, 3, "已具备系统设置权限，免调试直接配置桌面守护…");
+                        result = restore ? onMain(this::restoreLocalResult) : "使用已有系统设置权限。\n" + finishSetup(progress);
+                    } else {
+                        notifyProgress(progress, 1, 4, "正在连接电视本机调试（127.0.0.1:5555）…");
                         File folder = new File(context.getNoBackupFilesDir(), "home-setup");
                         if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("Cannot save local key");
                         LocalAdbWire wire = new LocalAdbWire();
@@ -277,7 +366,10 @@ final class LocalHomeAuthorizer {
                         java.security.KeyPair key = LocalAdbWire.key(folder);
                         check();
                         issue = HomeDeviceGuide.Issue.CONNECTION;
-                        wire.connect("127.0.0.1", 5555, key, status -> issue = HomeDeviceGuide.Issue.AUTHORIZATION);
+                        wire.connect("127.0.0.1", 5555, key, status -> {
+                            issue = HomeDeviceGuide.Issue.AUTHORIZATION;
+                            notifyProgress(progress, 1, 4, "请在电视系统弹窗中选择「允许」本机调试授权…");
+                        });
                         issue = HomeDeviceGuide.Issue.SYSTEM;
                         check();
                         HomeShellSetup commands = new HomeShellSetup(command -> {
@@ -287,15 +379,35 @@ final class LocalHomeAuthorizer {
                             return output;
                         }, android.os.Process.myUid() / 100000);
                         commands.authenticate();
+                        AotCompiler.markLocalAdbAuthorized(context);
                         Diagnostics.event("HOME_AUTO_ADB_AUTHENTICATED");
                         if (restore) result = restore(commands);
                         else {
+                            notifyProgress(progress, 2, 4, "本机调试已授权，正在授予系统设置权限…");
                             onMain(() -> { HomeSetupSnapshot.capture(context); HomeSetup.begin(context); return null; });
                             commands.grantSettings();
                             // An explicit repair re-applies HOME even if a stale OEM preference
                             // table still lists us. A read-only status query never comes here.
-                            if (!BuildEdition.RESTRICTED) commands.selectHome(HomeSetup.OWN);
-                            result = "本机调试连接已授权。\n" + finishSetup();
+                            if (!BuildEdition.RESTRICTED) {
+                                notifyProgress(progress, 3, 4, "正在尝试设置默认桌面（兼容 Android 10+ Role）…");
+                                commands.selectHome(HomeSetup.OWN);
+                            }
+                            boolean nativeReadyNow = !BuildEdition.RESTRICTED && onMain(() -> SystemIntegration.homeIsOurs(context));
+                            if (!nativeReadyNow && !SystemIntegration.bridgeHomeGuardSupported()) {
+                                String apkPath = onMain(() -> SystemIntegration.apkPath(context));
+                                if (HomeShellSetup.validApkPath(apkPath)) {
+                                    notifyProgress(progress, 3, 4, "固件锁定原厂桌面，正在自动启动实时任务桥守护…");
+                                    try {
+                                        commands.startTaskBridge(apkPath, android.os.Process.myUid());
+                                        for (int wait = 0; wait < 60; wait++) {
+                                            check();
+                                            if (SystemIntegration.bridgeHomeGuardSupported()) break;
+                                            sleepMs(100);
+                                        }
+                                    } catch (Exception ignored) { }
+                                }
+                            }
+                            result = "本机调试连接已授权。\n" + finishSetup(progress);
                         }
                     }
                 }
@@ -310,7 +422,7 @@ final class LocalHomeAuthorizer {
                 // A previously granted settings permission survives ADB being switched off.
                 // Only an explicit, still-live setup may use it; timeout/cancel never does.
                 if (!restore && !cancelled && !expired) try {
-                    String fallback = onMain(() -> SystemIntegration.authorized(context)) ? finishSetup() : null;
+                    String fallback = onMain(() -> SystemIntegration.authorized(context)) ? finishSetup(progress) : null;
                     if (fallback != null) {
                         issue = HomeDeviceGuide.Issue.NONE;
                         Diagnostics.event("HOME_AUTO_EXISTING_PERMISSION_FALLBACK");
@@ -329,7 +441,7 @@ final class LocalHomeAuthorizer {
     }
 
     /** Worker orchestration; each settings mutation is serialized on the main thread. */
-    private String finishSetup() throws Exception {
+    private String finishSetup(ProgressListener progress) throws Exception {
         String ready = onMain(() -> {
             HomeSetupSnapshot.capture(context);
             if (!HomeSetup.prefs(context).getBoolean("setup_requested", false) || HomeSetup.paused(context))
@@ -339,12 +451,13 @@ final class LocalHomeAuthorizer {
                 Diagnostics.event("HOME_AUTO_NATIVE_SELECTED");
                 return "系统当前 Home 入口已选择 Marco TV。\n请继续检查实体 Home 返回及实际重启效果。";
             }
-            if (!SystemIntegration.authorized(context))
+            if (!SystemIntegration.authorized(context) && !SystemIntegration.bridgeHomeGuardSupported())
                 return "电视未确认默认桌面，也未授予兼容设置权限。请使用系统桌面选择或辅助功能设置。";
             return null;
         });
         if (ready != null) return ready;
-        boolean rebind = onMain(() -> {
+        notifyProgress(progress, 3, 4, "正在启用桌面守护并检查实时通道…");
+        boolean needsDeadBindReset = onMain(() -> {
             // When falling back to compatibility after a native HOME attempt failed (or from prior NATIVE_KEYS_ONLY),
             // switch runtime guard mode to WINDOW_PULLBACK while preserving user's NATIVE_HOME preference.
             HomeSetupPolicy.DesktopChoice choice = SystemIntegration.desktopChoice(context);
@@ -354,37 +467,95 @@ final class LocalHomeAuthorizer {
                 SystemIntegration.setGuardModePreservingChoice(context, HomeSetupPolicy.GuardMode.WINDOW_PULLBACK);
             }
             HomeSetup.requestCompatibility(context);
-            // An allowed-but-dead binding survives some reinstalls/firmware restarts.
-            // Only this explicit setup may toggle our own service; other entries stay.
-            if (HomeSetup.serviceEnabled(context) && !HomeKeyService.connected) {
+            SystemIntegration.ensureHomeKeyServiceComponentEnabled(context);
+            // An allowed-but-dead binding survives some reinstalls/firmware restarts on Android 9+.
+            // Skip toggling our AccessibilityService component when Shell Bridge Home Guard is already ready.
+            if (!SystemIntegration.bridgeHomeGuardSupported() && HomeSetup.serviceEnabled(context) && !HomeKeyService.connected) {
                 Diagnostics.event("HOME_AUTO_SERVICE_REBIND_REQUESTED");
-                return SystemIntegration.removeOwnHomeService(context);
+                SystemIntegration.removeOwnHomeService(context);
+                return true;
             }
             return false;
         });
-        if (rebind) {
-            // Let AccessibilityManager observe the removal before adding our entry back.
-            Thread.sleep(700);
-            check();
+        if (needsDeadBindReset) {
+            purgeDeadAccessibilityBinding(progress);
         }
+        notifyProgress(progress, 4, 4, "正在激活实时桌面守护与开机自启…");
         onMain(() -> {
-            SystemIntegration.recover(context);
+            if (SystemIntegration.authorized(context)) SystemIntegration.recover(context);
             HomeSetup.finishCompatibilityConsent(context);
             SystemIntegration.startRecovery(context);
             return null;
         });
-        for (int i=0; i<30; i++) {
+        if (SystemIntegration.bridgeHomeGuardSupported()) {
+            SystemIntegration.configureBridgeGuardNow(context);
+        }
+        int initialPolls = needsDeadBindReset ? 20 : 10;
+        for (int i=0; i<initialPolls; i++) {
             check();
-            if (HomeKeyService.connected || !onMain(() -> HomeSetup.serviceEnabled(context))) break;
-            Thread.sleep(100);
+            if (SystemIntegration.bridgeHomeGuardActive() || HomeKeyService.connected) break;
+            if (!SystemIntegration.bridgeHomeGuardSupported() && !onMain(() -> HomeSetup.serviceEnabled(context))) break;
+            sleepMs(100);
+        }
+        // Even if HomeKeyService was disabled before clicking (e.g. user toggled it off and back on),
+        // Android 9 can still retain a stale DEAD ConnectionRecord in mBindingServices.
+        // If recover() enabled it in Settings.Secure but the system still did not bind it, purge once.
+        if (!needsDeadBindReset && !SystemIntegration.bridgeHomeGuardActive() && !HomeKeyService.connected
+                && !SystemIntegration.bridgeHomeGuardSupported()
+                && onMain(() -> SystemIntegration.authorized(context) && HomeSetup.serviceEnabled(context))) {
+            onMain(() -> {
+                Diagnostics.event("HOME_AUTO_SERVICE_REBIND_POST_RECOVER");
+                SystemIntegration.removeOwnHomeService(context);
+                return null;
+            });
+            purgeDeadAccessibilityBinding(progress);
+            onMain(() -> {
+                SystemIntegration.recover(context);
+                HomeSetup.finishCompatibilityConsent(context);
+                SystemIntegration.startRecovery(context);
+                return null;
+            });
+            for (int i = 0; i < 12; i++) {
+                check();
+                if (HomeKeyService.connected || !onMain(() -> HomeSetup.serviceEnabled(context))) break;
+                sleepMs(100);
+            }
         }
         return onMain(() -> {
+            if (SystemIntegration.bridgeHomeGuardActive()) {
+                HomeSetup.markBridgeGuardEnrolled(context);
+                Diagnostics.event("HOME_AUTO_BRIDGE_GUARD_ACTIVE");
+                return "任务桥实时桌面守护已连接生效（无需重启，保留原厂音量手感）。"
+                        + "\n系统实际 Home 入口由原厂固件锁定，已自动切换实时守护并开启开机自启。";
+            }
             boolean enabled = HomeSetup.serviceEnabled(context);
             Diagnostics.event(enabled && HomeKeyService.connected ? "HOME_AUTO_COMPAT_CONNECTED" : "HOME_AUTO_COMPAT_UNCONNECTED");
             return enabled ? (HomeKeyService.connected ? "Home 兼容服务已连接。" : "系统已允许 Home 服务，但尚未连接；还不能确认按键接管生效。")
                     + "\n系统实际 Home 入口未改为 Marco TV，使用兼容方式返回；仍需检查实体 Home 和实际重启。"
                     : "已获得设置授权，但电视未允许启用 Home 服务。请在其他设置方式中打开系统辅助功能。";
         });
+    }
+
+    private void purgeDeadAccessibilityBinding(ProgressListener progress) throws Exception {
+        notifyProgress(progress, 3, 4, "正在重置系统无障碍绑定以清除残留状态…");
+        boolean disabled = onMain(() -> SystemIntegration.setHomeKeyServiceComponentEnabled(context, false));
+        try {
+            // Allow PackageManagerService to dispatch batched ACTION_PACKAGE_CHANGED so
+            // AccessibilityManagerService drops the stale DEAD ConnectionRecord from mBindingServices.
+            sleepMs(disabled ? 550 : 300);
+            check();
+        } finally {
+            if (disabled) {
+                try {
+                    onMainUnchecked(() -> SystemIntegration.setHomeKeyServiceComponentEnabled(context, true));
+                } catch (Exception ignored) {
+                    SystemIntegration.setHomeKeyServiceComponentEnabled(context, true);
+                }
+            }
+        }
+        notifyProgress(progress, 3, 4, "正在重新注册 Home 兼容服务并同步状态…");
+        sleepMs(350);
+        check();
     }
 
     private boolean hasUnavailableRecordedTarget() {

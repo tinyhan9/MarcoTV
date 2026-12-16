@@ -19,7 +19,7 @@ final class PanelWindow extends Dialog {
     private View activeContent;
     private final java.util.IdentityHashMap<View,PageMotion> motions=new java.util.IdentityHashMap<>();
     private UiMotion shade;
-    private int shadeR = 11, shadeG = 14, shadeB = 20;
+    private int shadeR = DesignTokens.SHADE_SETTINGS_R, shadeG = DesignTokens.SHADE_SETTINGS_G, shadeB = DesignTokens.SHADE_SETTINGS_B;
     private int lastDecorColor = Color.TRANSPARENT;
     private int generation;
     private boolean closing;
@@ -155,9 +155,8 @@ final class PanelWindow extends Dialog {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             configureFullscreenWindow();
-        }else if(host.drawer!=null){
-            host.drawer.cancelConfirm();
         }
+        host.syncLiveWallpaper();
     }
     void present(TvDialog page,View content,boolean preview,boolean centered,boolean network){
         if(closing&&super.isShowing())dismissNow();
@@ -179,14 +178,14 @@ final class PanelWindow extends Dialog {
         activeContent=content;
         boolean fullscreen=page.isFullscreen();
         boolean inSettings=fullscreen||host.dialogs.hasPage("main");
-        boolean floatingNetwork=(network||page.hasControlGlass())&&!inSettings;
+        boolean floatingNetwork=network&&!inSettings;
         if(preview||floatingNetwork){
             shade.to(0);
         }else if(inSettings){
-            shadeR=11;shadeG=14;shadeB=20;
+            shadeR=DesignTokens.SHADE_SETTINGS_R;shadeG=DesignTokens.SHADE_SETTINGS_G;shadeB=DesignTokens.SHADE_SETTINGS_B;
             shade.to(255);
         }else if(centered){
-            shadeR=5;shadeG=7;shadeB=11;
+            shadeR=DesignTokens.SHADE_CENTERED_R;shadeG=DesignTokens.SHADE_CENTERED_G;shadeB=DesignTokens.SHADE_CENTERED_B;
             shade.to(148);
         }else{
             shadeR=0;shadeG=0;shadeB=0;
@@ -205,29 +204,20 @@ final class PanelWindow extends Dialog {
         }else if(inSettings&&!preview){
             int targetW=centered?800:network?460:540;
             int targetH=centered?476:network?Math.max(page.networkHeight()+44,340):476;
-            p=new FrameLayout.LayoutParams(Math.min(dp(targetW),width-dp(64)),Math.min(dp(targetH),height-dp(36)));
+            p=new FrameLayout.LayoutParams(Math.min(dp(targetW),width-dp(DesignTokens.SPACE_8)),Math.min(dp(targetH),height-dp(36)));
             p.gravity=Gravity.CENTER;
             p.rightMargin=0;
         }else{
             p=new FrameLayout.LayoutParams(Math.min(dp(page.isPersonalization()?276:preview?276:centered?800:floatingNetwork?300:360),
-                    width-dp(48)),Math.min(dp(page.isPersonalization()?516:preview?252:centered?476:floatingNetwork?(network?page.networkHeight():340):516),height-dp(24)));
+                    width-dp(DesignTokens.SPACE_6)),Math.min(dp(page.isPersonalization()?516:preview?252:centered?476:floatingNetwork?page.networkHeight():516),height-dp(DesignTokens.SPACE_3)));
             p.gravity=centered?Gravity.CENTER:Gravity.RIGHT|Gravity.CENTER_VERTICAL;
-            p.rightMargin=centered?0:dp(page.isPersonalization()||preview?20:24);
+            p.rightMargin=centered?0:dp(page.isPersonalization()||preview?20:DesignTokens.SPACE_3);
             if(floatingNetwork){
                 p.gravity=Gravity.TOP|Gravity.LEFT;
                 p.rightMargin=0;
-                p.leftMargin=Math.max(dp(16),Math.min(width-p.width-dp(16),Math.round(host.home.wifiAnchorX()-p.width*.5f)));
-                p.topMargin=Math.min(Math.round(host.home.wifiAnchorY()+dp(27)),height-p.height-dp(16));
+                p.leftMargin=Math.max(dp(DesignTokens.SPACE_2),Math.min(width-p.width-dp(DesignTokens.SPACE_2),Math.round(host.home.wifiAnchorX()-p.width*.5f)));
+                p.topMargin=Math.min(Math.round(host.home.wifiAnchorY()+dp(27)),height-p.height-dp(DesignTokens.SPACE_2));
             }
-        }
-        boolean controlCenter="control_center".equals(page.pageKey());
-        if(controlCenter && outgoing==null){
-            content.setPivotX(host.home.wifiAnchorX()-p.leftMargin);
-            content.setPivotY(host.home.wifiAnchorY()-p.topMargin);
-            content.setScaleX(.18f);
-            content.setScaleY(.18f);
-            content.animate().scaleX(1).scaleY(1).setDuration(300)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator(1.7f)).start();
         }
         boolean attached=content.getParent()==root;
         if(!attached){
@@ -303,7 +293,6 @@ final class PanelWindow extends Dialog {
             }
             return true;
         }
-        if(host.drawer!=null&&host.drawer.handleConfirm(event))return true;
         if(current!=null&&current.handlePageKey(event))return true;
         return super.dispatchKeyEvent(event);
     }
@@ -313,7 +302,6 @@ final class PanelWindow extends Dialog {
             dismissNow();
             return;
         }
-        boolean bubble=current!=null&&"control_center".equals(current.pageKey());
         current=null;
         if(!super.isShowing()||closing)return;
         closing=true;
@@ -324,10 +312,7 @@ final class PanelWindow extends Dialog {
             dismissNow();
             return;
         }
-        if(bubble){
-            activeContent.animate().scaleX(.18f).scaleY(.18f).setDuration(195)
-                    .setInterpolator(new android.view.animation.AccelerateInterpolator()).start();
-        }else motion.x.to(dp(24));
+        motion.x.to(dp(24));
         motion.alpha.to(0,()->{
             if(closing&&generation==epoch)dismissNow();
         });

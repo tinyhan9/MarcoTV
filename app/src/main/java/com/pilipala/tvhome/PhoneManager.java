@@ -24,7 +24,7 @@ final class PhoneManager implements PhoneHttp.Handler {
     static final String[] KEYS={"card_row_position","card_width","card_height","card_depth","card_radius","focus_scale","card_surface","label_opacity","clock_size","clock_color_mode","clock_hue","clock_lightness","clock_shadow","weather_size","ambient_clock_size","ambient_clock_brightness",
             "ambient_dim","wallpaper_dim","motion_duration"};
     static final String[] LABELS={"卡片行上下位置","卡片宽度","卡片高度","卡片厚度","卡片圆角","选中放大幅度","卡片高光","名称显示强度","桌面时间大小","时间颜色模式","时间自定义色相","时间自定义明度","时间对比阴影","天气模块大小","屏保时间大小","屏保时间亮度","屏保背景压暗","壁纸压暗","动效时长"};
-    static final int[] DEFAULTS={75,100,100,0,32,16,55,0,96,0,210,82,35,100,176,100,72,10,260};
+    static final int[] DEFAULTS={75,100,100,0,32,16,55,0,HomeHierarchyPolicy.DEFAULT_CLOCK_SIZE,0,210,82,35,100,176,100,72,10,260};
     private final MainActivity host;
     private PhoneHttp server;
     private volatile String authority="",pairCode="",nonce="",clientAddress="",cookie="",csrf="",initialTab="desktop",initialCardId="",initialCardLabel="";
@@ -145,8 +145,16 @@ final class PhoneManager implements PhoneHttp.Handler {
                     }
                     Intent open=new Intent(Intent.ACTION_VIEW).setDataAndType(UpdateApkProvider.inboxUri(file),mime)
                             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    try{host.startActivity(open);}
-                    catch(RuntimeException unavailable){host.toast("系统未允许打开或没有适用应用，可选择「另存到…」");}
+                    host.launchAfterWallpaperRelease(result -> {
+                        try {
+                            host.startActivity(open);
+                        } catch (RuntimeException unavailable) {
+                            host.toast("系统未允许打开或没有适用应用，可选择「另存到…」");
+                            result.finished(false);
+                            return;
+                        }
+                        result.finished(true);
+                    });
                 }).setNegativeButton("返回",null).create());
     }
 
@@ -870,6 +878,7 @@ final class PhoneManager implements PhoneHttp.Handler {
                     host.wallpaperLibrary.applyEntry(host,entry);
                     revision++;
                     notifyWallpaperChanged();
+                    if(host.controlCenter!=null)host.controlCenter.receivedFile();
                     host.toast("已导入并应用壁纸："+entry.title);
                     return json(state());
                 }catch(IOException error){
@@ -924,6 +933,7 @@ final class PhoneManager implements PhoneHttp.Handler {
                     host.cards.markImageCover(cardId,bmp);
                     host.catalog.applyCoverImage(cardId,bmp);
                     revision++;
+                    if(host.controlCenter!=null)host.controlCenter.receivedFile();
                     host.toast("已更新卡片封面："+tileName);
                     return json(state());
                 }finally{
@@ -950,6 +960,8 @@ final class PhoneManager implements PhoneHttp.Handler {
                     fileName.isEmpty()?"动态壁纸":WallpaperLibrary.cleanTitle(fileName,"动态壁纸"));
             try{
                 imported=host.wallpaperLibrary.importVideo(r.body,title,fileName);
+            }catch(InterruptedIOException error){
+                return fail(409,error.getMessage());
             }catch(IOException error){
                 return fail(400,error.getMessage()==null?"视频无法识别，请使用 MP4（H.264）格式":error.getMessage());
             }
@@ -957,12 +969,13 @@ final class PhoneManager implements PhoneHttp.Handler {
             PhoneHttp.Response res=main(()->{
                 if(closed||!approved)return fail(401,"连接已关闭");
                 if(host.localPreview!=null)return fail(409,"电视正在调整外观，请先退出后再上传");
-                if(expected!=revision||!host.foreground)return fail(409,"电视状态已变化，请刷新后上传");
+                if(expected!=revision||!host.canDecodeWallpaperFrames())return fail(409,"电视状态已变化，请刷新后上传");
                 ownEdit=true;
                 try{
                     host.wallpaperLibrary.applyEntry(host,entry);
                     revision++;
                     notifyWallpaperChanged();
+                    if(host.controlCenter!=null)host.controlCenter.receivedFile();
                     host.toast("已导入动态壁纸："+entry.title);
                     return json(state());
                 }catch(IOException error){
@@ -1009,6 +1022,8 @@ final class PhoneManager implements PhoneHttp.Handler {
             }
             try{
                 imported=host.wallpaperLibrary.importVideo(temp,title,fileName);
+            }catch(InterruptedIOException error){
+                return fail(409,error.getMessage());
             }catch(IOException error){
                 return fail(400,error.getMessage()==null?"视频无法识别，请使用标准 MP4（H.264）链接":error.getMessage());
             }
@@ -1016,12 +1031,13 @@ final class PhoneManager implements PhoneHttp.Handler {
             PhoneHttp.Response res=main(()->{
                 if(closed||!approved)return fail(401,"连接已关闭");
                 if(host.localPreview!=null)return fail(409,"电视正在调整外观，请先退出后再导入");
-                if(expected!=revision||!host.foreground)return fail(409,"电视状态已变化，请刷新后重试");
+                if(expected!=revision||!host.canDecodeWallpaperFrames())return fail(409,"电视状态已变化，请刷新后重试");
                 ownEdit=true;
                 try{
                     host.wallpaperLibrary.applyEntry(host,entry);
                     revision++;
                     notifyWallpaperChanged();
+                    if(host.controlCenter!=null)host.controlCenter.receivedFile();
                     host.toast("已导入动态壁纸："+entry.title);
                     return json(state());
                 }catch(IOException error){

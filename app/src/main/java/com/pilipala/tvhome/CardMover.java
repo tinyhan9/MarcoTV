@@ -2,11 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.pilipala.tvhome;
 
+import android.os.SystemClock;
 import android.view.KeyEvent;
 import java.util.ArrayList;
 import java.util.Collections;
 
-/** Reorders one home shelf with the remote: left/right moves the card, OK saves, Back restores. */
+/**
+ * Reorders one home shelf with the remote: direction keys swap tiles immediately, and remaining
+ * stationary for 600ms without other keys enters merge-ready (never auto-merging). Only an explicit
+ * confirm key merges with the card just swapped out of the focused slot; direction keys keep moving;
+ * BACK cancels merge-ready while staying in move mode.
+ */
 final class CardMover {
     private final MainActivity host;
     private final HomeView view;
@@ -14,81 +20,241 @@ final class CardMover {
     private ArrayList<Tile> moveOriginal;
     private int moveOriginalIndex;
     private boolean swallowMoveKey;
+    private final FolderModel.HoverMergeState hoverMerge = new FolderModel.HoverMergeState();
+    private final Runnable enterMergeReadyTask = this::onDwellElapsed;
 
     CardMover(MainActivity host, HomeView view) {
         this.host = host;
         this.view = view;
     }
 
-    boolean active(){
-        return movingRow!=null;
+    boolean active() {
+        return movingRow != null;
     }
 
-    void begin(){
-        if(view.row<0||view.rows.isEmpty()||view.rows.get(view.row).tiles.isEmpty())return;
-        movingRow=view.rows.get(view.row);
-        moveOriginal=new ArrayList<>(movingRow.tiles);
-        moveOriginalIndex=movingRow.selected;
+    boolean isMergeReady() {
+        return active() && hoverMerge.isMergeReady(SystemClock.uptimeMillis());
+    }
+
+    boolean isHovering() {
+        return isMergeReady();
+    }
+
+    int hoverTargetIndex() {
+        return isMergeReady() ? hoverMerge.targetIndex() : -1;
+    }
+
+    String mergeTargetLabel() {
+        int idx = hoverTargetIndex();
+        if (movingRow == null || idx < 0 || idx >= movingRow.tiles.size()) return "";
+        String label = movingRow.tiles.get(idx).label;
+        return label == null ? "" : label;
+    }
+
+    int movingIndex() {
+        return movingRow == null ? -1 : movingRow.selected;
+    }
+
+    float hoverProgress() {
+        return isMergeReady() ? hoverMerge.progress(SystemClock.uptimeMillis()) : 0f;
+    }
+
+    void begin() {
+        if (view.row < 0 || view.rows.isEmpty() || view.rows.get(view.row).tiles.isEmpty()) return;
+        cancelHover();
+        movingRow = view.rows.get(view.row);
+        moveOriginal = new ArrayList<>(movingRow.tiles);
+        moveOriginalIndex = movingRow.selected;
         view.describeFocus();
-        host.toast("左右移动 · 确定放下 · 返回取消");
+        boolean canFolderHere = !"order_favorites".equals(movingRow.orderKey)
+                && (movingRow.orderKey == null || !movingRow.orderKey.startsWith("order_group:"))
+                && !movingRow.tiles.get(movingRow.selected).isFolder();
+        host.toast(canFolderHere
+                ? "左右换位 · 停留 0.6 秒进入合并预备 · 确定放下 · 返回取消"
+                : "左右移动 · 确定放下 · 返回取消");
         view.invalidate();
     }
 
-    void finish(boolean save){
-        if(movingRow==null)return;
-        if(save){
-            StringBuilder order=new StringBuilder();
-            for(Tile t:movingRow.tiles){
-                if(order.length()>0)order.append('|');
-                order.append(t.id);
-            }
-            android.content.SharedPreferences.Editor edit=host.preferences.edit().putString(movingRow.orderKey,order.toString());
-            if(movingRow.orderKey.equals("order_tv"))edit.putString("tv_sort","custom");
-            edit.apply();
-            host.cards.syncPinOrder(movingRow.tiles);
-        }else{
-            movingRow.tiles=moveOriginal;
-            movingRow.selected=moveOriginalIndex;
+    void finish(boolean save) {
+        if (movingRow == null) return;
+        cancelHover();
+        if (save) {
+            persistRowOrder(movingRow);
+        } else {
+            movingRow.tiles = moveOriginal;
+            movingRow.selected = moveOriginalIndex;
         }
-        movingRow=null;
-        moveOriginal=null;
+        movingRow = null;
+        moveOriginal = null;
         view.ensureVisible();
         view.animateFocus();
         view.describeFocus();
         view.invalidate();
     }
 
+    private void persistRowOrder(Row targetRow) {
+        StringBuilder order = new StringBuilder();
+        for (Tile t : targetRow.tiles) {
+            if (order.length() > 0) order.append('|');
+            order.append(t.id);
+        }
+        android.content.SharedPreferences.Editor edit = host.preferences.edit()
+                .putString(targetRow.orderKey, order.toString());
+        if (targetRow.orderKey.equals("order_tv")) edit.putString("tv_sort", "custom");
+        edit.apply();
+        host.cards.syncPinOrder(targetRow.tiles);
+    }
+
     /** Cancels an unfinished move and forgets a pending key release. */
-    void reset(){
+    void reset() {
+        cancelHover();
         finish(false);
-        swallowMoveKey=false;
+        swallowMoveKey = false;
+    }
+
+    private void startDwell(int targetIndex, int direction) {
+        cancelHover();
+        hoverMerge.start(targetIndex, direction, SystemClock.uptimeMillis());
+        host.handler.postDelayed(enterMergeReadyTask, FolderModel.MERGE_HOLD_MS);
+    }
+
+    private void onDwellElapsed() {
+        if (!active() || !hoverMerge.isActive()) return;
+        long now = SystemClock.uptimeMillis();
+        if (!hoverMerge.isMergeReady(now)) {
+            host.handler.postDelayed(enterMergeReadyTask, Math.max(16L, hoverMerge.msUntilMergeReady(now)));
+            return;
+        }
+        view.describeFocus();
+        view.invalidate();
+    }
+
+    private void cancelHover() {
+        hoverMerge.cancel();
+        host.handler.removeCallbacks(enterMergeReadyTask);
+    }
+
+    private void confirmMerge(long nowMs) {
+        if (!active() || !hoverMerge.isActive()) return;
+        int targetIndex = hoverMerge.targetIndex();
+        if (!hoverMerge.confirmMerge(nowMs)) return;
+        host.handler.removeCallbacks(enterMergeReadyTask);
+        Row rowRef = movingRow;
+        int from = rowRef.selected;
+        if (from < 0 || from >= rowRef.tiles.size() || targetIndex < 0 || targetIndex >= rowRef.tiles.size() || from == targetIndex) {
+            finish(false);
+            return;
+        }
+        Tile moving = rowRef.tiles.get(from);
+        Tile target = rowRef.tiles.get(targetIndex);
+        if (!FolderModel.canMerge(moving.id, moving.isFolder(), moving.pinned,
+                target.id, target.isFolder(), target.pinned, rowRef.orderKey)) {
+            finish(false);
+            return;
+        }
+
+        String focusFolderId;
+        synchronized (FolderModel.FOLDER_LOCK) {
+            if (target.isFolder()) {
+                if (!host.cards.addToFolder(target.id, moving.id)) {
+                    host.toast("文件夹已满或包含重复应用");
+                    finish(false);
+                    return;
+                }
+                focusFolderId = target.id;
+                ArrayList<Tile> nextOrder = new ArrayList<>();
+                for (int i = 0; i < rowRef.tiles.size(); i++) {
+                    if (i != from) nextOrder.add(rowRef.tiles.get(i));
+                }
+                rowRef.tiles = nextOrder;
+                persistRowOrder(rowRef);
+                host.toast("已加入文件夹「" + target.label + "」");
+            } else {
+                String newFolderId = host.cards.createFolder(target.id, moving.id, FolderModel.DEFAULT_TITLE);
+                if (newFolderId == null) {
+                    host.toast("无法创建文件夹");
+                    finish(false);
+                    return;
+                }
+                if (target.pinned) {
+                    host.cards.pinFirst(newFolderId);
+                    host.cards.unpin(target.id);
+                    host.cards.unpin(moving.id);
+                }
+                focusFolderId = newFolderId;
+                Tile placeholder = new Tile();
+                placeholder.id = newFolderId;
+                placeholder.kind = Tile.KIND_FOLDER;
+                placeholder.label = FolderModel.DEFAULT_TITLE;
+                placeholder.pinned = target.pinned;
+                ArrayList<Tile> nextOrder = new ArrayList<>();
+                for (int i = 0; i < rowRef.tiles.size(); i++) {
+                    if (i == from) continue;
+                    if (i == targetIndex) nextOrder.add(placeholder);
+                    else nextOrder.add(rowRef.tiles.get(i));
+                }
+                rowRef.tiles = nextOrder;
+                persistRowOrder(rowRef);
+                host.toast("已创建文件夹「" + FolderModel.DEFAULT_TITLE + "」");
+            }
+        }
+
+        movingRow = null;
+        moveOriginal = null;
+        host.focusAfterLoad = focusFolderId;
+        host.loadApplications();
     }
 
     /** Handles a key press while moving; the matching key release is swallowed. */
-    boolean keyDown(int code){
-        swallowMoveKey=true;
-        if(code==KeyEvent.KEYCODE_BACK)finish(false);
-        else if(HomeView.isConfirmKey(code))finish(true);
-        else if(code==KeyEvent.KEYCODE_DPAD_LEFT||code==KeyEvent.KEYCODE_DPAD_RIGHT){
-            int from=movingRow.selected,to=from+(code==KeyEvent.KEYCODE_DPAD_LEFT?-1:1);
-            if(to>=0&&to<movingRow.tiles.size()){
-                if(movingRow.tiles.get(from).pinned!=movingRow.tiles.get(to).pinned)host.toast("置顶卡片优先，请先调整置顶状态");
-                else {
-                    Collections.swap(movingRow.tiles,from,to);
-                    movingRow.selected=to;
+    boolean keyDown(int code) {
+        swallowMoveKey = true;
+        long now = SystemClock.uptimeMillis();
+        if (code == KeyEvent.KEYCODE_BACK) {
+            if (hoverMerge.cancelMergeReady(now)) {
+                host.handler.removeCallbacks(enterMergeReadyTask);
+                view.describeFocus();
+                view.invalidate();
+                return true;
+            }
+            finish(false);
+        } else if (HomeView.isConfirmKey(code)) {
+            if (hoverMerge.isMergeReady(now)) {
+                confirmMerge(now);
+                return true;
+            }
+            finish(true);
+        } else if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            cancelHover();
+            int dir = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1;
+            int from = movingRow.selected;
+            int to = from + dir;
+            if (to >= 0 && to < movingRow.tiles.size()) {
+                Tile moving = movingRow.tiles.get(from);
+                Tile target = movingRow.tiles.get(to);
+                if (moving.pinned != target.pinned) {
+                    host.toast("置顶卡片优先，请先调整置顶状态");
+                } else {
+                    Collections.swap(movingRow.tiles, from, to);
+                    movingRow.selected = to;
+                    if (FolderModel.canMerge(moving.id, moving.isFolder(), moving.pinned,
+                            target.id, target.isFolder(), target.pinned, movingRow.orderKey)) {
+                        startDwell(from, dir);
+                    }
                     view.ensureVisible();
                     view.animateFocus();
                     view.describeFocus();
                 }
             }
+        } else {
+            cancelHover();
         }
         view.invalidate();
         return true;
     }
 
-    boolean swallowKeyUp(){
-        if(!swallowMoveKey)return false;
-        swallowMoveKey=false;
+    boolean swallowKeyUp() {
+        if (!swallowMoveKey) return false;
+        swallowMoveKey = false;
         return true;
     }
 }

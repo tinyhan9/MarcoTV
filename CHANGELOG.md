@@ -1,5 +1,94 @@
 # 更新记录
 
+## 0.26.0 · 2026-12-15
+
+- **全量整合 `0.22.2` / `0.22.3` 与 `0.23`–`0.25.3` 特性，并强化默认桌面守护、桌面天气与低配电视流畅度**：
+  - **整合 `0.22.2` / `0.22.3` 改进**：保留离开桌面打开应用/最近任务时先释放动态壁纸解码器并在返回桌面后自动恢复（`AppHandoff` / `canDecodeWallpaperFrames`）、后台停止封面抽帧与延迟壁纸解码、Marco 互联配对手机发送文件收件夹（`PhoneInbox`）、Android 6 壁纸传输修复、受限系统兼容版独立更新通道与设置页统一「全部应用」入口。
+  - **默认桌面与 Home 守护可靠性修复**：新增 Shell `TaskBridge` 实时 Home 守护与全屏品牌化桌面启用向导；修复 Android 9 无障碍服务 `mBindingServices` 残留 `DEAD` 绑定导致的「未连接」问题（自动临时停用并恢复 `HomeKeyService` 组件以强制重绑，且在启动/开机/初始化路径防呆自愈）；修复切回设置页时后台回调丢失与「立即恢复兼容」误暂停逻辑。
+  - **桌面天气默认启用、重启保留与多源兜底**：桌面天气默认启用并放宽冷启动与重启后的可见性门控与 12 小时缓存截止；修复清除城市与缓存崩溃；新增网络连通监听与有界离线重试、约 100 座内置中国城市离线秒搜、无密钥 HTTPS 城市自动识别与三级 HTTPS 天气源自动回退（Open-Meteo → MET Norway → wttr.in）。
+  - **低配电视流畅度优化**：低内存（≤ 2.3 GB）或非效果优先档位默认使用 `SurfaceView` HWC 硬件叠加层播放动态壁纸（静置 GPU 0 帧零开销）；首页新增有界 LRU 静置卡片预烘焙缓存与共享焦点玻璃层缓存，并在切出/内存压力时及时释放，实测小米 `MiTV-ASTP0` 连续滚动 `TessellationCache` 由 `99.8%` 降至 `0.91%`、掉帧率由 `39.28%` 降至 `17.05%`、P50 由 `15ms` 降至 `10ms`。
+  - **桌面交互与个性化升级**：集成 Marco 控制中心（含 `iPhoneDuo` 顶栏动态状态徽标、实时网速/内存、音量与亮度滑块）、毛玻璃 5 列「全部应用」抽屉、自定义首页分组、悬停合并首页文件夹、自动磁贴合成与图标无缝延展、焦点视差与启动转场、性能档位、开机/唤醒直达、照片轮播屏保与必应每日一图、遥控器按键音、AOT 后台预编译与公开兼容性矩阵。
+- **0.25.1–0.25.3 审查修复明细**：
+  - **AOT 后台预编译门控**：`AotCompiler`（含 `UpdateManager` 路径）仅在 `home-setup` 目录已有密钥且曾成功授权本机 ADB 时静默触发，`LocalAdbWire.connectSilent()` 在签名被拒时直接失败且绝不发送公钥弹窗；仅在真正执行 `compile` 命令时写入已尝试标记，空输出判失败、45 秒超时记为「未确认」。
+  - **开机直达与备份校验**：`boot_pending` 增加开机 120 秒时效窗口，普通按 Home 回桌绝不误触发；`EXTRA_BOOT_LAUNCH` 路径先校验 `CONSUMED_BOOT_ROUND` 防止 `recreate()` 重复触发；`KIND_INPUT` 信号源直达目标排除出跨设备备份并在恢复时校验目标存在。
+  - **启动转场与性能档位**：已派发启动转场在 `onPause` 保留、改由 `onStop`/`onResume` 复原（失败即刻复原不变），目标匹配改为「行 + 索引」避免多行同应用联动；升级安装自动档默认为「效果优先」，仅全新安装按硬件降档且 GL 渲染器探测推迟至首帧之后。
+  - **照片屏保与必应每日一图**：照片轮播解码改用独立执行器 `Marco-slideshow`（不再与 `wallpaperReads` 共用队列）并在任务丢弃时重置加载索引；`HomeView` 与 `MarcoDreamService` 遇坏图自动跳过并指数退避，切图淡入淡出改用上一张真实末帧变换消除 `1.04` 倍跳变；必应每日一图仅在网络可用并真正建立连接发出请求后才计入「今日已尝试」。
+  - **控制中心与按键状态**：控制中心放行 `VOLUME_UP`/`DOWN`/`MUTE` 与 `MEDIA_*` 键交给系统，1 秒轮询同步回读外部音量变化；屏保长按 `MENU` 唤醒与打开控制中心时清理 `wakingKey`/`longPressed`/`menu` 标志避免首次 `OK` 被吞；首页首行按住上键自动重复时不误开控制中心（仅 `repeatCount == 0`）。
+  - **移动卡片、首页文件夹与全部应用缓存**：移动卡片恢复按方向键立即换位，停留 600ms 无其他按键才进入两段式合并预备并显示明显进度提示，`onPause()` 自动 `mover.reset()`；`FolderOverlay` 导航音改为在格子 `OnFocusChange` 回调中播放；文件夹读写以 `FolderModel.FOLDER_LOCK` 串行化，可见成员少于 2 个不显示为文件夹并自动清理已卸载成员；全部应用页改为直接复用 `ArtworkCache`/`TileComposer` 共享缓存，不再为每个 `Entry` 或 `TileCellView` 持有独立位图副本。
+  - **首页底部渐隐、冷启动看门狗与离线测试稳定性**：首页底部渐隐移除 `saveLayer` + `DST_OUT`，改为按行 y 坐标直接计算透明衰减（渐隐带收窄至 `1050–1080`，下一行预览露出约 `96px`、透明度 `45%`，消除 `y=1020` 阴影硬切）；冷启动 5 秒首帧看门狗在 `PowerManager.isInteractive()` 为 `false` 时不计时、不 `recreate()`；修复 `HomeKeyServiceChecks` 异步 `TaskBridgeClient.worker` 竞态并通过连续 3 轮全量 `test_offline.py` 与 6 路并发 60 次压测。
+- **通知监听快速复活评估文档与实验开关（C3）**：
+  - 新增评估文档 `docs/通知监听快速复活评估.md`，结合源码盘点 `PlaybackListenerService` 既有 1500ms 待机强杀路径、`RecoveryService` 与 `SystemIntegration.respectExternalHomeServiceOff()` 的竞态边界、零新增权限与安全限制，明确当前不作为默认行为并列出待实测验收清单。
+  - 新增 `NotificationRevivePolicy` 并在「设置 → 系统与关于 → 诊断与高级恢复」提供默认关闭的「通知监听快速复活（实验）」开关（存储于设备本地 `system_integration`，不跨设备备份，零新增权限，不触碰其他应用服务）；仅在用户手动开启且满足全部门控（含 `HomeSetup.serviceEnabled && !HomeKeyService.connected` 与 15 秒冷却）时，借 `PlaybackListenerService.onListenerConnected()` 在 500ms 后触发既有 `SystemIntegration.startRecovery()`，并新增离线测试 `test_notification_revive.py`。
+- **遥控器按键音（F6）**：
+  - 新增 `KeySoundPolicy` 并在「设置 → 网络、互联与声音 → 声音」增加可选开关「遥控器按键音」（`key_sound_enabled`，默认关闭，纳入 `SettingsCatalog` / `BackupStore` 白名单、`HomeAppearanceCache` 与 `SettingsTaxonomy`）。
+  - 在首页（`HomeView`）、控制中心（`ControlCenter`）与文件夹浮层（`FolderOverlay`）焦点移动时调用 `View.playSoundEffect(SoundEffectConstants.NAVIGATION_*)`，确认操作时调用 `SoundEffectConstants.CLICK`，并同时遵循系统 `Settings.System.SOUND_EFFECTS_ENABLED` 触摸音设置；新增离线测试 `test_key_sound.py`。
+- **照片轮播屏保与必应每日一图（F5）**：
+  - 新增 `PhotoSlideshowPolicy` 与屏保来源选项「照片轮播（Ken Burns 推拉）」（`ambient_source`，纳入 `SettingsCatalog` / `BackupStore` 白名单、`HomeAppearanceCache` 与 `SettingsTaxonomy`）：在桌面闲置屏保（`HomeView` + `WallpaperLayerView`）与系统屏保（`MarcoDreamService`）中轮播「我的壁纸」静态图片，每张 12 秒、缩放严格限定在 `1.0–1.08` 并配合防露边平移与平滑淡入淡出。
+  - 新增 `BingWallpaperPolicy`、`BingWallpaperStore` 并在「我的壁纸」新增「必应每日一图」壁纸源：通过 `network_security_config`（`bing.com` / `bing.net`）与应用侧手动重定向校验强制仅走 HTTPS，按自然日每天最多拉取一次，下载或校验失败时仅清理临时 `.part` 文件并完整保留上一张缓存壁纸；同步更新 `docs/隐私说明.md` 并新增离线测试 `test_photo_bing.py`。
+- **首页文件夹（F4）**：
+  - 新增 `FolderModel` 与 `CardMover` 600ms 悬停合并状态机：在长按 → 「移动卡片」状态下，将卡片移至相邻卡片或现有文件夹上停留 600ms 即可自动合并为文件夹（期间显示合并进度环，再按同方向键可跳过换位、反向回退或返回取消）。
+  - `HomeView` 为文件夹磁贴绘制 2×2 缩略图网格（超出 4 个显示 `+N` 角标）；新增 `FolderOverlay` 纯 Java 浮层视图，按确认键从原位通过 `UiMotion` 展开浮层网格，支持打开应用、重命名、单卡移出（剩余不足 2 项自动解散）与一键解散，长按文件夹磁贴亦提供对应管理菜单。
+  - 文件夹数据持久化至 `CardStore`（`folders` 集合与 `folder:<slug>` 成员列表，复用 `name:<id>` 命名），纳入 `SettingsCatalog` 与 `BackupStore` 白名单，并在 `MenuMigration` / `BackupStore.apply` 接入幂等迁移清理，同步在 `SettingsMigrationChecks` 与 `test_folders.py` 补充老备份恢复迁移校验。
+- **性能档位（M3）**：
+  - 新增 `PerformanceTier`：首次启动在后台按 `ActivityManager.isLowRamDevice()`、`memoryClass`、屏幕分辨率与 GLES 渲染器字符串（`Mali-4xx` / `Mali-T7xx` 记为低档）自动判定「效果优先 / 均衡 / 流畅优先」并落盘至本机 `performance_tier_auto`（不纳入跨机备份）。
+  - 效果优先全开；均衡关闭掠光且高斯阴影仅保留一层（按需分配）；流畅优先关闭阴影位图、3D 厚度层、焦点视差与启动转场，焦点缩放直接跳到目标并释放阴影缓存。
+  - 在「设置 → 通用与桌面 → 性能档位」支持手动覆盖（用户设置优先于自动判定），`SettingsCatalog` 与 `BackupStore` 仅备份用户的手动覆盖（`performance_tier_override`），不备份自动判定结果；新增离线测试 `test_performance_tier.py`。
+- **竞品已知坑预防性检查（C2）**：
+  - 新增 `StabilityGuards` 冷启动首帧 5 秒看门狗：`MainActivity` 在首帧未于 5 秒内绘制完成时写入诊断事件 `COLD_START_FIRST_FRAME_TIMEOUT`，并在每轮开机内最多自动 `recreate()` 一次（按启动轮次记录于本机 `stability_guards`，不纳入跨机备份）。
+  - 加固视频壁纸进出 App 过渡与绿条防护：切出应用前及返回未就绪时由 `HomeView.coverWithPosterImmediately()` 即刻覆盖静态海报（`posterOverlayAlpha = 1f`），确认解码器首帧后再淡出；`LiveWallpaperPolicy.evenAlignedSurfaceSize` 与 `LiveWallpaperView` 对 `SurfaceView` 按视频宽高比执行偶数尺寸对齐。
+  - 打通 `WallpaperLoader` → `MainActivity` → `ControlCenter` / `AllAppsDrawer` / `OverviewRenderer` / `PreviewBackdrop` 的 `wallpaperGeneration` 监听链路，壁纸版本变化时自动失效并重建毛玻璃模糊背景；新增离线测试 `test_stability_guards.py`。
+- **兼容性公开矩阵与脱敏矩阵行生成（C1）**：
+  - 新建 `docs/兼容性矩阵.md`，按「品牌/型号/系统/固件 × 安装/默认桌面/Home 守护/开机/唤醒/动态壁纸/最近任务/投屏/控制中心音量/亮度」建立公开实测矩阵（仅填入小米 `MiTV-ASTP0` 已有实测记录，其余一律标记「— 未测」）。
+  - 新增 `CompatibilityMatrixFormatter` 并在 `HealthPanel` 本地诊断与诊断导出页增加「生成矩阵行」按钮，支持生成不含序列号/IP/SSID 的脱敏 Markdown 表格行并一键复制或导出，方便贴入 GitHub Issue；新增离线测试 `test_compat_matrix.py`。
+- **信号源增强（F3）**：
+  - 新增 `InputSourcePolicy` 与纯 Canvas 矢量绘制的 `InputIconDrawable`（风格与 `SettingsIconDrawable` 一致），输入源卡片支持改名与 6 款设备图标选择（游戏机 / Apple TV / 电脑 / 机顶盒 / 摄像机 / 通用 HDMI），图标（`icon:<id>`）与名称（`name:<id>`）同步纳入 `SettingsCatalog` 与 `BackupStore` 白名单，手动添加的 `包名/组件名` 卡片不受影响。
+  - `AppCatalog` 在 `TvInputManager` 列表为空时按品牌（小米 / 海信 VIDAA / 海思 TPV）使用显式 `ComponentName` Intent 探测厂商兜底信号源（探测失败不显示），并将全部 10 条显式 Intent 逐条写入代码注释与 `docs/使用说明.md`（均标注「待实测」）；新增离线测试 `test_input_source.py`。
+- **开机/唤醒直达（F2）**：
+  - 新增 `AutoLaunchPolicy`，在首页单卡长按菜单增加「设为开机打开 / 取消开机打开」（适用于应用与信号源，全局唯一），并在「设置 → 遥控器与多任务 → 开机/唤醒直达」支持随时查看、切换或取消；同步纳入 `SettingsCatalog` / `BackupStore` 白名单与 `SettingsTaxonomy`。
+  - `BootReceiver` 与唤醒恢复流程在回到 Marco TV 首帧绘制后延迟 1.5 秒拉起目标（期间任意遥控按键即取消以优先响应用户操作），遵循「唤醒后恢复桌面」开关组合逻辑，并在目标应用卸载或缺失时自动清除；新增离线测试 `test_auto_launch.py`。
+- **应用启动转场（M2）**：
+  - 新增基于 `MotionSpring` 的 `LaunchTransitionModel`：在首页确认打开应用时，选中磁贴于 180ms 内放大至 1.15 倍并淡出、其余内容同步淡出 30%，随后执行 `startActivity` 并调用 `overridePendingTransition(0, 0)`；返回桌面保持既有 `entrance` 进场动画不变；启动失败时立即恢复原状并保留原有错误提示文案。
+  - 在设置（通用与桌面 → 桌面外观）与 Magic Desktop 新增「应用启动转场」开关（`launch_transition_enabled`，默认开），同步纳入 `SettingsCatalog` / `BackupStore` 白名单、`HomeAppearanceCache` 与 `SettingsTaxonomy`，并新增离线测试 `test_launch_transition.py`。
+- **焦点视差与可选回弹（M1）**：
+  - `MotionSpring` 新增阻尼比参数（默认保持 `1.0` 临界阻尼），精确解析支持欠阻尼（如 `0.78`）与过阻尼响应，保留既有快速反向位置/速度连续性；在 Magic Desktop 新增「焦点弹性：稳重 (1.0) / 灵动 (0.78)」选项并同步至 `HomeAppearanceCache`、`SettingsCatalog` / `BackupStore` 白名单与 `SettingsTaxonomy`。
+  - 新增独立 `FocusParallax`（独立双轴 `MotionSpring`），焦点磁贴按最近方向键触发 `±6px`、背景层与内容层 `1:1.6` 位移视差并在 `300ms` 内平滑回中；扩展 `test_motion.py` 欠阻尼超调幅度与收敛时间测试（原有 10 项全部通过）并新增 `test_focus_parallax.py`。
+- **全部应用页重做（V4）**：
+  - 将 `AllAppsDrawer` 重构为全屏模糊壁纸 + 60% 暗化背景（不再使用卡片式弹窗），采用 6 列 16:9 磁贴网格，复用 V2 `TileComposer` 合成磁贴与首页 `drawTile` 一致的弹簧放大上浮、阴影、表面高光/掠光及边缘高光焦点效果。
+  - 顶部精简为标题「全部应用 · N」、筛选胶囊（全部 / TV / 手机 / 已隐藏）与右上「菜单键：更多」提示，移除说明文字与底部通栏按钮；返回键直接返回，菜单键呼出 `ChoiceMenu` 提供「查找其他入口 / 应用管理与卸载」，保留既有长按管理/卸载/添加到桌面流程并同步更新 `DrawerHomeChecks` 与离线测试 `test_all_apps_drawer.py`。
+- **下一行预览与连续滚动（V3）**：
+  - 新增 `HomeShelfScrollPolicy` 并在 `HomeView` 移除 `0.96` 行硬切：当前行下方以 45% 透明度露出下一行磁贴上沿约 40%（不绘制磁贴名称），替代原有纯标题提示，换行时由 `section` 弹簧连续纵向滚动并按距离平滑衰减。
+  - 将内容区裁切下边界由 `1068` 扩至 `1080`，并在底部 `60px`（`1020–1080`）增加 `DST_OUT` 透明渐隐遮罩，同时保持「我的应用」`card_row_position` 上下位置参数完整有效；新增离线测试 `test_shelf_scroll.py`。
+- **设计令牌与品牌写法统一（A1）**：
+  - 新增 `DesignTokens`，集中管理背景层 0–3、文字层级、品牌紫强调色、焦点白、语义状态色、玻璃填充/描边、字号阶梯（96/40/34/28/23）、圆角（12/22/32）与 8pt 间距网格，并完成 `HomeView`、`SettingsScreen`、`TvDialog`、`PanelWindow`、`AllAppsDrawer` 首轮硬编码替换（8 位十六进制字面量行数 114 → 0）。
+  - 将设置页左侧选中条、「通用与桌面」图标底色与「屏保已开启」状态徽章统一为品牌紫，保持开关绿色。
+  - 统一 `HomeHeaderMenu` 与界面品牌文案为 `Marco TV`、`Magic Desktop`、`Marco 互联`，并补充离线校验（`test_design_tokens.py`）。
+- **渲染开销基线与低成本修正（A2）**：
+  - 新增 `HomeAppearanceCache`，在 `HomeView.loadAppearance()` 一次性缓存 `wallpaper_dim`、卡片宽高/厚度/圆角/位置及无锁时钟快照，彻底移除 `HomeView.drawScene()` 中的每帧 `SharedPreferences` 读取，并在偏好变更时通过监听器和预览刷新自动失效重载。
+  - 将静态壁纸与压暗层拆至 `HomeView` 下方的独立 `WallpaperLayerView`（仅在壁纸、压暗或屏保过渡变化时重绘），`HomeView` 改为透明背景，保持 `LiveWallpaperView` 动态壁纸层级不变。
+  - 新增 `scripts/perf_sample.py`（固定三场景 ADB 帧耗时与 PSS 采样脚本，待实机执行）及 `test_render_cache.py` 离线校验。
+- **AOT 后台预编译与状态展示（A3）**：
+  - 新增 `AotCompiler` 与 `HomeShellSetup.compileSpeed()`，在本机 ADB 授权完成、任务桥启动完成及在线更新后首次启动时，按 `versionCode` 后台最多执行一次 `cmd package compile -m speed -f com.pilipala.tvhome`（不阻塞 UI，失败静默仅记诊断，无重试风暴）。
+  - 在「设置 → 系统与关于」与「状态中心 / 详细状态」新增只读项「编译优化：已完成 / 未执行 / 不支持」，并新增离线测试 `test_aot_compiler.py`。
+- **Marco 控制中心（F1）**：
+  - 新增 `ControlCenter`（右侧 560px 浮动玻璃面板，复用 160px 模糊壁纸底图 + `0xB3101722` 叠色 + 1.5px 白色 22% 描边 + `UiMotion` 40px 滑入淡入）与纯逻辑 `ControlCenterModel`。
+  - 支持顶栏按上、Wi-Fi 图标按上/确定及长按菜单键呼出（保留单击菜单键打开设置），返回或最左按左键恢复原焦点，Home 键立即关闭。
+  - 集成时间/网络信号/实时 `TrafficStats` 网速（关闭即停）/可用内存、复用 `VolumeRepeatEngine` 且带系统回读校验的媒体音量滑块、按写入能力显隐的亮度滑块、5 枚圆形快捷键（信号源/无线投屏/Marco 互联/最近任务/屏保）、3 枚横排卡片（Wi-Fi 与网络/Magic Desktop/全部设置）及新版本更新胶囊。
+  - 同步接入 `SettingsTaxonomy` 开关与说明、`BackupStore` 白名单（`control_center_enabled`）、`docs/使用说明.md` 与 `test_control_center.py` 离线校验。
+- **首页层级重配（V1）**：
+  - 新增 `HomeHierarchyPolicy`，桌面时钟 `clock_size` 默认值从 `96` 降至 `68`（约 70%，保留 `36–160` 自定义上限，屏保 `ambient_clock_size` 保持 `176` 与 Lite 默认 `96` 不变），并对旧版默认 `96` 执行一次 `clock_size_v023` 迁移（已自定义的非 `96` 尺寸完全保留）。
+  - 行标题由 `34px Bold` 调整为 `30px Medium`（透明度 `85%`），焦点磁贴名称维持 `36px Bold`、未选中名称默认隐藏，并在 Magic Desktop 中新增与 `label_opacity` 联动的「始终显示名称（55%）」快捷预设。
+  - 首页左上角收起态品牌徽标新增带 4px 内边距的深色毛玻璃胶囊底，亮壁纸下保持清晰对比度，并可平滑过渡至展开菜单栏；新增离线测试 `test_home_hierarchy.py`。
+- **自动磁贴生成与 Lite 同步（V2）**：
+  - 新增纯 Java / API 14 兼容的 `TilePalette`（24×24 采样跳过透明与近黑白像素、HSL 饱和度加权众数主色提取、顶部 +8% / 底部 −10% 竖向渐变、WCAG 对比度自动黑白墨字选择）与异步 `TileComposer`（对无横幅且无用户封面的应用合成 16:9 横幅位图：竖向渐变 + 极低透明度放大模糊图标纹理 + 左侧 1/3 52% 高度图标 + 右侧 Title 字号应用名，走现有 banner 路径）。
+  - 为 `ArtworkCache` 增加 `cacheDir/composed-tiles` 磁盘缓存层（16 MB 上限、按包失效、完全独立于 `filesDir` 与 `BackupStore` 白名单，不进备份且可随时重建）。
+  - 在 Magic Desktop 新增「自动生成磁贴（默认开）」开关（同步 `SettingsCatalog` / `BackupStore` 白名单 `auto_compose_tiles`），关闭时可退回原有图标卡片样式；同步将 `TilePalette` 主色提取与纯色竖向渐变（无模糊纹理）下放至 Marco TV Lite，并新增离线测试 `test_tile_composer.py`。
+
+## 0.22.3 · 2026-12-05
+
+- 从桌面打开应用或切换到最近任务时，Marco TV 会先释放动态壁纸的解码器。播放视频期间壁纸保持停止，回到桌面并重新显示壁纸后自动恢复。
+- 桌面离开前台后，图库与手机导入停止提取新的视频封面。尚未完成的桌面壁纸图像加载推迟到下次显示时，只处理最后选定的壁纸。
+- 在小米 MiTV-ASTP0（Android 9）上使用修复候选包实测。Marco Movie 播放 71 Mbps 的 4K HEVC 测试片期间，32 次采样均未发现壁纸播放器。按 Home 返回后，原动态壁纸恢复出帧。
+
 ## 0.22.2 · 2026-12-01
 
 - 时钟旁新增控制中心，提供 Wi-Fi、媒体音量、桌面亮度、互联授权和电视设置。Wi-Fi 子页沿用玻璃样式，底部按钮聚焦时完整显示。桌面亮度调节 Marco TV 的画面。

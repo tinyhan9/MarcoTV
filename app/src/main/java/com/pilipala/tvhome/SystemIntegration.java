@@ -47,9 +47,31 @@ final class SystemIntegration {
         if (choice == null) return;
         prefs(context).edit().putString(PREF_USER_DESKTOP_CHOICE, choice.prefValue).commit();
     }
+    static String apkPath(Context context) {
+        if (context == null) return "";
+        try {
+            ApplicationInfo ai = context.getApplicationInfo();
+            return ai != null && ai.sourceDir != null ? ai.sourceDir : "";
+        } catch (RuntimeException ignored) {
+            return "";
+        }
+    }
+    static boolean bridgeHomeGuardSupported() {
+        return TaskBridgeClient.homeGuardSupported();
+    }
+    static boolean bridgeHomeGuardActive() {
+        return TaskBridgeClient.homeGuardActive();
+    }
+    static boolean configureBridgeGuardNow(Context context) {
+        if (!TaskBridgeClient.homeGuardSupported()) return false;
+        try {
+            TaskBridgeClient.configure(context, false);
+        } catch (Exception ignored) { }
+        return TaskBridgeClient.homeGuardActive();
+    }
     static HomeSetupPolicy.DesktopState desktopState(Context context) {
         SharedPreferences p = prefs(context);
-        return HomeSetupPolicy.resolveDesktopState(
+        HomeSetupPolicy.DesktopState base = HomeSetupPolicy.resolveDesktopState(
                 desktopChoice(context),
                 BuildEdition.RESTRICTED,
                 HomeSetup.paused(context),
@@ -65,6 +87,21 @@ final class SystemIntegration {
                 HomeKeyService.runtimeKeyFilterRequested,
                 HomeKeyService.runtimeModeApplied,
                 HomeKeyService.runtimeVolumeYieldFailed);
+        boolean nativeActive = !BuildEdition.RESTRICTED && homeIsOurs(context);
+        HomeSetupPolicy.GuardMode mode = guardMode(context);
+        if (!nativeActive && !HomeSetup.paused(context) && p.getBoolean("home_compat", false)
+                && mode != HomeSetupPolicy.GuardMode.NATIVE_KEYS_ONLY
+                && TaskBridgeClient.homeGuardActive()
+                && !HomeKeyService.connected
+                && !base.keyFilterStillActiveUnexpectedly) {
+            String eff = "任务桥实时守护（直控 Home，音量和方向键交由系统处理）";
+            String reason = base.userChoice == HomeSetupPolicy.DesktopChoice.NATIVE_HOME
+                    ? "原生 HOME 被固件锁定，已自动切换为任务桥实时守护（无需无障碍，音量和方向键交由系统处理）"
+                    : "无（任务桥实时守护运行中，无需重启或无障碍即可响应实体 Home）";
+            return new HomeSetupPolicy.DesktopState(base.userChoice, base.userChoiceLabel, eff, reason,
+                    false, false, false, false, false);
+        }
+        return base;
     }
     static void setGuardMode(Context context, HomeSetupPolicy.GuardMode mode) {
         HomeSetupPolicy.GuardMode target = mode == null ? HomeSetupPolicy.GuardMode.WINDOW_PULLBACK : mode;
@@ -1059,6 +1096,7 @@ final class SystemIntegration {
      * last saw the service present (a runtime removal pauses and clears that marker).
      */
     static boolean restoreCompatAfterBoot(Context context) {
+        ensureHomeKeyServiceComponentEnabled(context);
         SharedPreferences p = prefs(context);
         if (!authorized(context) || !HomeSetup.unlocked(context) || HomeSetup.paused(context)
                 || !p.getBoolean("home_compat", false) || p.getBoolean("setup_accessibility_pending", false)
@@ -1154,9 +1192,57 @@ final class SystemIntegration {
             return false;
         }
     }
+    /**
+     * Enables or disables ONLY Marco TV's own HomeKeyService component with DONT_KILL_APP.
+     * Used with an asynchronous pause between disable and enable so Android 9+ PackageManagerService
+     * actually delivers ACTION_PACKAGE_CHANGED and AccessibilityManagerService purges stale DEAD
+     * ServiceConnections from mBindingServices.
+     */
+    static boolean setHomeKeyServiceComponentEnabled(Context context, boolean enabled) {
+        if (context == null) return false;
+        try {
+            PackageManager pm = context.getPackageManager();
+            ComponentName cn = new ComponentName(context, "com.pilipala.tvhome.HomeKeyService");
+            int target = enabled
+                    ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+            pm.setComponentEnabledSetting(cn, target, PackageManager.DONT_KILL_APP);
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** Ensures HomeKeyService cannot remain disabled if the process died mid-reset. */
+    static void ensureHomeKeyServiceComponentEnabled(Context context) {
+        if (context == null) return;
+        try {
+            PackageManager pm = context.getPackageManager();
+            ComponentName cn = new ComponentName(context, "com.pilipala.tvhome.HomeKeyService");
+            int state = pm.getComponentEnabledSetting(cn);
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                    || state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER
+                    || state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED) {
+                pm.setComponentEnabledSetting(cn, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP);
+                Diagnostics.event("HOME_SERVICE_COMPONENT_REENABLED");
+            }
+        } catch (RuntimeException ignored) { }
+    }
+
+    /**
+     * Toggles ONLY Marco TV's own HomeKeyService component disabled -> enabled with DONT_KILL_APP.
+     * Prefer {@link #setHomeKeyServiceComponentEnabled} with an async gap on worker threads.
+     */
+    static boolean toggleOwnHomeServiceComponent(Context context) {
+        boolean off = setHomeKeyServiceComponentEnabled(context, false);
+        boolean on = setHomeKeyServiceComponentEnabled(context, true);
+        return off && on;
+    }
+
     static boolean restoreCompatOnUserConfirm(Context context) {
         HomeSetup.clearCompatReset(context);
         if (!authorized(context) || !HomeSetup.unlocked(context)) return false;
+        ensureHomeKeyServiceComponentEnabled(context);
         HomeSetupSnapshot.capture(context);
         refreshTrackedHomeForSetup(context);
         SharedPreferences p = prefs(context);
@@ -1164,6 +1250,11 @@ final class SystemIntegration {
                 .putBoolean("setup_paused", false).remove("setup_pause_reason")
                 .remove("setup_accessibility_pending").remove("standby_wake_return").commit();
         try {
+            boolean wasEnabledDead = HomeSetup.serviceEnabled(context) && !HomeKeyService.connected;
+            if (wasEnabledDead) {
+                removeOwnHomeService(context);
+                toggleOwnHomeServiceComponent(context);
+            }
             Set<String> wanted = services(Settings.Secure.getString(context.getContentResolver(),
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES));
             for (String service : new ArrayList<>(wanted)) if (own(service)) wanted.remove(service);
@@ -1270,6 +1361,12 @@ final class SystemIntegration {
         host.show(new TvDialog.Builder(activity).setPageId("recovery_confirm").setTitle("执行已启用的恢复？")
                 .setMessage("仅执行当前已启用的 ADB / Home 恢复设置，可能重新打开调试开关或恢复自身 Home 服务；不新增授权。唤醒恢复另外需要 Home 兼容和已连接的任务辅助服务。")
                 .setPositiveButton("执行恢复", (dialog, button) -> {
+                    ensureHomeKeyServiceComponentEnabled(activity);
+                    SharedPreferences p = prefs(activity);
+                    if (authorized(activity) && !HomeSetup.paused(activity)
+                            && p.getBoolean("home_compat", false) && !HomeSetup.serviceEnabled(activity)) {
+                        restoreCompatOnUserConfirm(activity);
+                    }
                     recover(activity);
                     startRecovery(activity);
                     status(activity, host);
@@ -1507,8 +1604,14 @@ final class SystemIntegration {
     }
     static String bridgeStatusLabel(Context context) {
         if (!TaskBridgeClient.connected()) return "未连接";
+        if (TaskBridgeClient.homeGuardActive()) {
+            String detail = TaskBridgeClient.homeTaskListenerActive() && TaskBridgeClient.homeKeyDeviceCount() > 0
+                    ? "任务栈＋实体 Home 双通道守护中"
+                    : (TaskBridgeClient.homeTaskListenerActive() ? "任务栈实时守护中" : "实体 Home 守护中");
+            return "已连接 · " + detail;
+        }
         if ("bridge_update_required".equals(TaskBridgeClient.volumeAssistReason())) {
-            return "已连接旧版任务桥（最近任务正常，需重启更新以启用音量辅助）";
+            return "已连接旧版任务桥（点一键配置可自动升级启用实时守护）";
         }
         if (TaskBridgeClient.volumeAudioWriteFailed()) {
             return "已连接 · 上次调音写入被系统拒绝（切换快速 Home 可重试）";

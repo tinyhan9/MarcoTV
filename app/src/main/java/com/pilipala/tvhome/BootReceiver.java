@@ -15,6 +15,7 @@ public final class BootReceiver extends BroadcastReceiver {
                 && !Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(action)
                 && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) return;
         if (!HomeSetup.consumeBootBroadcast(context, action)) return;
+        SystemIntegration.ensureHomeKeyServiceComponentEnabled(context);
         SystemIntegration.prefs(context).edit().putString("last_boot_action", action)
                 .putLong("last_boot_time", System.currentTimeMillis()).apply();
         Diagnostics.event("BOOT_RECOVERY_REQUESTED");
@@ -31,15 +32,28 @@ public final class BootReceiver extends BroadcastReceiver {
         }
         SystemIntegration.startRecovery(context);
         // Home preferences are credential-protected; ADB recovery can run before unlock.
-        if (!Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(action)) AmbientIntegration.configure(context);
+        if (!Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(action)) {
+            AmbientIntegration.configure(context);
+            if (Intent.ACTION_BOOT_COMPLETED.equals(action)
+                    && AutoLaunchPolicy.hasTarget(context.getSharedPreferences("home", Context.MODE_PRIVATE))) {
+                AutoLaunchPolicy.markBootPending(
+                        context.getSharedPreferences("auto_launch_state", Context.MODE_PRIVATE),
+                        HomeSetup.currentBootRoundKey(context),
+                        android.os.SystemClock.elapsedRealtime());
+            }
+        }
         if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) SystemIntegration.refreshHomeService(context);
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+            LocalHomeAuthorizer.ensureBridgeSilentAsync(context, true);
+        }
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 && (nativeReset || HomeSetup.shouldOpenAfterBoot(context, true))) {
             String token = HomeSetup.tryBeginBootRecoveryRequest(context);
             if (token != null) {
                 try {
                     context.startActivity(SystemIntegration.homeIntent(context)
-                            .putExtra(HomeSetup.EXTRA_EVENT_TOKEN, token));
+                            .putExtra(HomeSetup.EXTRA_EVENT_TOKEN, token)
+                            .putExtra(AutoLaunchPolicy.EXTRA_BOOT_LAUNCH, true));
                 }
                 catch (RuntimeException e) {
                     HomeSetup.markBootRecoveryLaunchDenied(context);

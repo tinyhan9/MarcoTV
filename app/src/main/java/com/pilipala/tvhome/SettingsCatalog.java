@@ -24,6 +24,8 @@ final class SettingsCatalog {
         specs.put("label_opacity",new int[]{0,100,0});
         specs.put("card_surface",new int[]{0,100,55});
         specs.put("motion_duration",new int[]{120,500,260});
+        specs.put("focus_damping_mode",new int[]{0,1,0});
+        specs.put("performance_tier_override",new int[]{0,3,0});
         specs.put("clock_style",new int[]{0,3,0});
         specs.put("clock_color_mode",new int[]{0,9,0});
         specs.put("clock_hue",new int[]{0,360,210});
@@ -33,12 +35,13 @@ final class SettingsCatalog {
         specs.put("weather_precip_mode",new int[]{0,2,1});
         specs.put("weather_size",new int[]{75,135,100});
         specs.put("clock_tilt",new int[]{0,14,10});
-        specs.put("clock_size",new int[]{36,160,96});
+        specs.put("clock_size",new int[]{36,160,68});
         specs.put("idle_seconds",new int[]{0,600,30});
         specs.put("ambient_clock_size",new int[]{100,280,176});
         specs.put("ambient_clock_brightness",new int[]{40,100,100});
         specs.put("ambient_dim",new int[]{0,100,72});
         specs.put("ambient_transition",new int[]{1,30,3});
+        specs.put("ambient_source",new int[]{0,1,0});
         specs.put("ambient_sleep_minutes",new int[]{0,240,60});
         specs.put("wallpaper_dim",new int[]{0,100,10});
         specs.put("wallpaper_builtin",new int[]{0,3,0});
@@ -50,9 +53,10 @@ final class SettingsCatalog {
         specs.put("recent_duration",new int[]{120,700,260});
         specs.put("recent_limit",new int[]{3,20,10});
         specs.put("recent_double_ms",new int[]{200,700,400});
+        specs.put("auto_launch_kind",new int[]{0,1,0});
         INT_SPECS=Collections.unmodifiableMap(specs);
         Set<String> home=new LinkedHashSet<>(specs.keySet());
-        home.addAll(Arrays.asList("ambient_enabled","ambient_pure_wallpaper","ambient_weather","weather_enabled","weather_show_icon","weather_show_current","weather_show_range","weather_show_city","weather_icon_colorful","now_playing","recent_enabled","recent_wake","tv_sort","wallpaper_label","wallpaper_id","order_tv","order_inputs","order_favorites","order_other"));
+        home.addAll(Arrays.asList("auto_compose_tiles","control_center_enabled","launch_transition_enabled","key_sound_enabled","auto_launch_id","auto_launch_label","ambient_enabled","ambient_pure_wallpaper","ambient_weather","weather_enabled","weather_show_icon","weather_show_current","weather_show_range","weather_show_city","weather_icon_colorful","now_playing","recent_enabled","recent_wake","tv_sort","wallpaper_label","wallpaper_id","order_tv","order_inputs","order_favorites","order_other"));
         HOME_KEYS=Collections.unmodifiableSet(home);
     }
     static int[] range(String key){
@@ -67,21 +71,28 @@ final class SettingsCatalog {
     }
     static boolean allowed(String group,String key){
         if(group==null||key==null)return false;
-        if(group.equals("home"))return HOME_KEYS.contains(key)||(key.startsWith("opened:")&&key.length()>7&&key.length()<=507);
-        if(group.equals("cards"))return Arrays.asList("favorites","hidden","pinned","manual_apps","pin_order").contains(key)||key.matches("(name|cover|manual|size):.{1,500}");
+        if(group.equals("home"))return HOME_KEYS.contains(key)
+                ||(key.startsWith("opened:")&&key.length()>7&&key.length()<=507)
+                ||key.matches("order_group:[a-z0-9_-]{1,64}");
+        if(group.equals("cards"))return Arrays.asList("favorites","hidden","pinned","manual_apps","pin_order","folders",
+                "shelf_order","shelf_hidden","shelf_custom_ids",
+                "shelf_tv_add","shelf_tv_remove","shelf_other_remove").contains(key)
+                ||key.matches("(name|cover|manual|size|icon):.{1,500}")||validFolderId(key)
+                ||validCustomGroupId(key)||key.matches("gname:group:[a-z0-9_-]{1,64}");
         if(group.equals("cast"))return key.equals("cast_mode")||key.equals("cast_confirm");
         return group.equals("menu_order")&&ORDER_KEYS.contains(key);
     }
     static String expectedType(String group,String key){
         if(group.equals("menu_order"))return "s";
-        if(group.equals("cards"))return (key.contains(":")||key.equals("pin_order"))?"s":"set";
+        if(group.equals("cards"))return (key.contains(":")||key.equals("pin_order")||key.equals("shelf_order"))?"s":"set";
         if(group.equals("cast"))return key.equals("cast_confirm")?"b":"i";
         if(key.startsWith("opened:"))return "l";
-        if(key.equals("ambient_enabled")||key.equals("ambient_pure_wallpaper")||key.equals("ambient_weather")
+        if(key.equals("auto_compose_tiles")||key.equals("control_center_enabled")||key.equals("launch_transition_enabled")||key.equals("key_sound_enabled")||key.equals("ambient_enabled")||key.equals("ambient_pure_wallpaper")||key.equals("ambient_weather")
                 ||key.equals("weather_enabled")||key.equals("weather_show_icon")||key.equals("weather_show_current")
                 ||key.equals("weather_show_range")||key.equals("weather_show_city")||key.equals("weather_icon_colorful")
                 ||key.equals("now_playing")||key.equals("recent_enabled")||key.equals("recent_wake"))return "b";
-        if(key.startsWith("order_")||key.equals("tv_sort")||key.equals("wallpaper_label")||key.equals("wallpaper_id"))return "s";
+        if(key.startsWith("order_")||key.equals("tv_sort")||key.equals("wallpaper_label")||key.equals("wallpaper_id")
+                ||key.equals("auto_launch_id")||key.equals("auto_launch_label"))return "s";
         return "i";
     }
     static boolean imageName(String name){
@@ -100,6 +111,23 @@ final class SettingsCatalog {
         }catch(NumberFormatException ignored){
             return false;
         }
+    }
+    static boolean validFolderId(String id){
+        return id!=null&&id.matches("folder:[a-z0-9_-]{1,64}");
+    }
+    static boolean validCustomGroupId(String id){
+        return id!=null&&id.matches("group:[a-z0-9_-]{1,64}");
+    }
+    static boolean validFolderMembers(String raw){
+        if(raw==null||raw.isEmpty()||raw.length()>16384)return false;
+        String[] parts=raw.split("\\|",-1);
+        if(parts.length<1||parts.length>36)return false;
+        HashSet<String> seen=new HashSet<>();
+        for(String part:parts){
+            if(part.isEmpty()||part.length()>500||part.startsWith("folder:"))return false;
+            if(!seen.add(part))return false;
+        }
+        return true;
     }
     static String remap(String saved,String[] from,String[] to){
         if(from.length!=to.length)throw new IllegalArgumentException("migration mapping");

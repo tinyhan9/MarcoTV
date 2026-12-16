@@ -1,27 +1,48 @@
 # Copyright (C) 2026 Pilipala
 # SPDX-License-Identifier: GPL-3.0-only
 """Offline state-policy checks. No device or system settings are modified."""
-import os, subprocess
+import os, subprocess, sys
 from build import ROOT, JDK, ANDROID, executable
 
+
+def run_checked(cmd, *, timeout=None):
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        if exc.stdout:
+            out = exc.stdout.decode('utf-8', 'replace') if isinstance(exc.stdout, bytes) else exc.stdout
+            print(out, end='', flush=True)
+        if exc.stderr:
+            err = exc.stderr.decode('utf-8', 'replace') if isinstance(exc.stderr, bytes) else exc.stderr
+            print(err, end='', file=sys.stderr, flush=True)
+        raise
+    if result.returncode != 0:
+        if result.stdout:
+            print(result.stdout, end='', flush=True)
+        if result.stderr:
+            print(result.stderr, end='', file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+    return result
+
+
 folder=ROOT/'build/home-setup-policy';folder.mkdir(parents=True,exist_ok=True)
-subprocess.run([str(executable(JDK/'bin','javac')),'-encoding','UTF-8','-d',str(folder),
+run_checked([str(executable(JDK/'bin','javac')),'-encoding','UTF-8','-d',str(folder),
     str(ROOT/'app/src/main/java/com/pilipala/tvhome/HomeSetupPolicy.java'),
     str(ROOT/'app/src/main/java/com/pilipala/tvhome/HomeInputGate.java'),
     str(ROOT/'app/src/main/java/com/pilipala/tvhome/HomeHeaderMenu.java'),
     str(ROOT/'app/src/main/java/com/pilipala/tvhome/OemLauncherExperimentPolicy.java'),
     str(ROOT/'app/src/main/java/com/pilipala/tvhome/HomeWindowPullPolicy.java'),
     str(ROOT/'app/src/main/java/com/pilipala/tvhome/HomePressTracker.java'),
-    str(ROOT/'scripts/HomeSetupChecks.java')],check=True)
-result=subprocess.run([str(executable(JDK/'bin','java')),'-cp',str(folder),'com.pilipala.tvhome.HomeSetupChecks'],check=True,capture_output=True,text=True)
+    str(ROOT/'scripts/HomeSetupChecks.java')])
+result=run_checked([str(executable(JDK/'bin','java')),'-cp',str(folder),'com.pilipala.tvhome.HomeSetupChecks'],timeout=30)
 (folder/'result.txt').write_text(result.stdout,encoding='utf8');print(result.stdout)
 
 # Only Android Base64 is shimmed; the protocol/key/socket code is compiled unchanged.
 stub=folder/'android/util/Base64.java';stub.parent.mkdir(parents=True,exist_ok=True)
 stub.write_text('package android.util; public class Base64 {public static final int NO_WRAP=2; public static String encodeToString(byte[] b,int flags){return java.util.Base64.getEncoder().encodeToString(b);}}',encoding='utf8')
-subprocess.run([str(executable(JDK/'bin','javac')),'-encoding','UTF-8','-d',str(folder),str(stub),
-    str(ROOT/'app/src/main/java/com/pilipala/tvhome/LocalAdbWire.java'),str(ROOT/'scripts/LocalAdbWireChecks.java')],check=True)
-result=subprocess.run([str(executable(JDK/'bin','java')),'-cp',str(folder),'com.pilipala.tvhome.LocalAdbWireChecks',str(folder/'fixture-key')],check=True,capture_output=True,text=True,timeout=40)
+run_checked([str(executable(JDK/'bin','javac')),'-encoding','UTF-8','-d',str(folder),str(stub),
+    str(ROOT/'app/src/main/java/com/pilipala/tvhome/LocalAdbWire.java'),str(ROOT/'scripts/LocalAdbWireChecks.java')])
+result=run_checked([str(executable(JDK/'bin','java')),'-cp',str(folder),'com.pilipala.tvhome.LocalAdbWireChecks',str(folder/'fixture-key')],timeout=40)
 (folder/'transport-result.txt').write_text(result.stdout,encoding='utf8');print(result.stdout)
 
 # End-to-end production flow checks: compiles real DefaultHomePanel, HomeSetup, SystemIntegration,
@@ -42,7 +63,7 @@ android_stubs={
   public static class VERSION { public static int SDK_INT=28; public static String RELEASE="9"; }
  }''',
  'android/os/SystemClock.java': '''package android.os;
- public class SystemClock { public static long elapsed=10000L; public static long uptimeMillis(){return elapsed;} public static long elapsedRealtime(){return elapsed;} }''',
+ public class SystemClock { public static volatile long elapsed=10000L; public static long uptimeMillis(){return elapsed;} public static long elapsedRealtime(){return elapsed;} }''',
  'android/os/Looper.java': '''package android.os;
  public class Looper { public static Looper getMainLooper(){return new Looper();} }''',
  'android/os/Handler.java': '''package android.os;
@@ -134,19 +155,19 @@ android_stubs={
   public static final String ACTION_APPLICATION_DEVELOPMENT_SETTINGS="android.settings.APPLICATION_DEVELOPMENT_SETTINGS";
   public static class Global {
    public static final String ADB_ENABLED="adb_enabled";
-   public static final Map<String,Integer> ints=new HashMap<>();
-   public static int getInt(ContentResolver r,String k,int d){return ints.containsKey(k)?ints.get(k):d;}
+   public static final Map<String,Integer> ints=Collections.synchronizedMap(new HashMap<>());
+   public static int getInt(ContentResolver r,String k,int d){Integer v=ints.get(k);return v!=null?v:d;}
    public static boolean putInt(ContentResolver r,String k,int v){ints.put(k,v);return true;}
   }
   public static class Secure {
    public static final String ACCESSIBILITY_ENABLED="accessibility_enabled";
    public static final String ENABLED_ACCESSIBILITY_SERVICES="enabled_accessibility_services";
-   public static final Map<String,Integer> ints=new HashMap<>();
-   public static final Map<String,String> strings=new HashMap<>();
-   public static int failNextPutStrings;
-   public static int failNextPutInts;
-   public static int throwNextPutInts;
-   public static int getInt(ContentResolver r,String k,int d){return ints.containsKey(k)?ints.get(k):d;}
+   public static final Map<String,Integer> ints=Collections.synchronizedMap(new HashMap<>());
+   public static final Map<String,String> strings=Collections.synchronizedMap(new HashMap<>());
+   public static volatile int failNextPutStrings;
+   public static volatile int failNextPutInts;
+   public static volatile int throwNextPutInts;
+   public static int getInt(ContentResolver r,String k,int d){Integer v=ints.get(k);return v!=null?v:d;}
    public static boolean putInt(ContentResolver r,String k,int v){if(throwNextPutInts>0){throwNextPutInts--;throw new SecurityException("putInt blocked");}if(failNextPutInts>0){failNextPutInts--;return false;}ints.put(k,v);return true;}
    public static String getString(ContentResolver r,String k){return strings.get(k);}
    public static boolean putString(ContentResolver r,String k,String v){if(failNextPutStrings>0){failNextPutStrings--;return false;}strings.put(k,v);return true;}
@@ -239,7 +260,7 @@ android_stubs={
  'android/content/BroadcastReceiver.java': '''package android.content;
  public abstract class BroadcastReceiver { public abstract void onReceive(Context context,Intent intent); }''',
  'android/content/pm/ApplicationInfo.java': '''package android.content.pm;
- public class ApplicationInfo { public static final int FLAG_SYSTEM=1; public boolean enabled=true; public int flags; }''',
+ public class ApplicationInfo { public static final int FLAG_SYSTEM=1; public boolean enabled=true; public int flags; public String sourceDir=""; }''',
  'android/content/pm/ActivityInfo.java': '''package android.content.pm;
  public class ActivityInfo { public String packageName,name; public boolean enabled=true,exported=true; public ApplicationInfo applicationInfo=new ApplicationInfo(); }''',
  'android/content/pm/ResolveInfo.java': '''package android.content.pm;
@@ -255,6 +276,7 @@ android_stubs={
   public final List<ResolveInfo> homes=Collections.synchronizedList(new ArrayList<>());
   public final Map<String,ResolveInfo> actions=Collections.synchronizedMap(new HashMap<>());
   public final Map<String,Integer> appEnabledStates=Collections.synchronizedMap(new HashMap<>());
+  public final Map<String,Integer> componentStates=Collections.synchronizedMap(new HashMap<>());
   public ResolveInfo resolveActivity(Intent i,int flags){
    if(i.getTargetClass()!=null){
     if(failResolveMainActivity)return null;
@@ -279,8 +301,21 @@ android_stubs={
    }
    return 0;
   }
-  public int getComponentEnabledSetting(ComponentName c){return alias;}
-  public void setComponentEnabledSetting(ComponentName c,int v,int flags){if(failAlias)throw new IllegalStateException("alias");alias=v;}
+  public int getComponentEnabledSetting(ComponentName c){
+   if(c!=null&&!"com.pilipala.tvhome.HomeActivity".equals(c.getClassName())){
+    Integer s=componentStates.get(c.flattenToString());
+    return s!=null?s:COMPONENT_ENABLED_STATE_DEFAULT;
+   }
+   return alias;
+  }
+  public void setComponentEnabledSetting(ComponentName c,int v,int flags){
+   if(c!=null&&!"com.pilipala.tvhome.HomeActivity".equals(c.getClassName())){
+    componentStates.put(c.flattenToString(),v);
+    return;
+   }
+   if(failAlias)throw new IllegalStateException("alias");
+   alias=v;
+  }
   public int getApplicationEnabledSetting(String pkg){
    if(throwOnAppEnabledState)throw new SecurityException("getApplicationEnabledSetting blocked");
    Integer explicit=appEnabledStates.get(pkg);
@@ -315,11 +350,12 @@ android_stubs={
   public UserManager userManager=new UserManager();
   public PowerManager powerManager=new PowerManager();
   public boolean secureAuthorized,roleAvailable,startActivityThrows;
-  public final List<Intent> startedActivities=new ArrayList<>();
-  public final List<Integer> startedReqCodes=new ArrayList<>();
+  public final List<Intent> startedActivities=Collections.synchronizedList(new ArrayList<>());
+  public final List<Integer> startedReqCodes=Collections.synchronizedList(new ArrayList<>());
   public Context getApplicationContext(){return this;}
   public Context createDeviceProtectedStorageContext(){return this;}
   public String getPackageName(){return "com.pilipala.tvhome";}
+  public android.content.pm.ApplicationInfo getApplicationInfo(){return new android.content.pm.ApplicationInfo();}
   public PackageManager getPackageManager(){return pm;}
   public ContentResolver getContentResolver(){return resolver;}
   public SharedPreferences getSharedPreferences(String name,int mode){return "system_integration".equals(name)?sysPrefs:homePrefs;}
@@ -360,7 +396,7 @@ flow_files=[]
 for rel,content in android_stubs.items():
     p=flow/rel;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(content,encoding='utf8');flow_files.append(p)
 prod_names=[
-    'HomeSetupPolicy.java','OemLauncherExperimentPolicy.java','HomeDeviceGuide.java','HomeShellSetup.java','HomePressTracker.java',
+    'HomeSetupPolicy.java','OemLauncherExperimentPolicy.java','HomeDeviceGuide.java','HomeBrandStrategy.java','HomeShellSetup.java','AotCompiler.java','AutoLaunchPolicy.java','HomePressTracker.java',
     'HomeSetup.java','HomeSetupSnapshot.java','SystemIntegration.java','DefaultHomePanel.java',
     'LocalHomeAuthorizer.java','BootReceiver.java','StatusSnapshot.java','TaskBridgeClient.java',
 ]
@@ -368,8 +404,8 @@ flow_files += [ROOT/'app/src/main/java/com/pilipala/tvhome'/n for n in prod_name
 flow_files += [ROOT/'app/src/main/java/io/nayuki/qrcodegen'/n for n in ['BitBuffer.java','DataTooLongException.java','QrSegment.java','QrCode.java']]
 flow_files += [ROOT/'scripts/HomeFlowChecks.java']
 flow_cp=os.pathsep.join([str(flow),str(json_jar),str(ANDROID)])
-subprocess.run([str(executable(JDK/'bin','javac')),'-encoding','UTF-8','-cp',flow_cp,'-d',str(flow),*[str(p) for p in flow_files]],check=True)
-result=subprocess.run([str(executable(JDK/'bin','java')),f'-Dfixture.dir={flow}','-cp',flow_cp,'com.pilipala.tvhome.HomeFlowChecks'],check=True,capture_output=True,text=True,timeout=30)
+run_checked([str(executable(JDK/'bin','javac')),'-encoding','UTF-8','-cp',flow_cp,'-d',str(flow),*[str(p) for p in flow_files]])
+result=run_checked([str(executable(JDK/'bin','java')),f'-Dfixture.dir={flow}','-cp',flow_cp,'com.pilipala.tvhome.HomeFlowChecks'],timeout=30)
 (flow/'result.txt').write_text(result.stdout,encoding='utf8');print(result.stdout)
 
 # Verify accessibility service XML never enables key filtering by default while keeping opt-in capability.
@@ -418,9 +454,9 @@ svc_stubs['android/content/Intent.java']=svc_stubs['android/content/Intent.java'
  '  public static final String ACTION_SCREEN_ON="android.intent.action.SCREEN_ON";'
 )
 svc_stubs['android/content/Context.java']=svc_stubs['android/content/Context.java'].replace(
- 'public final List<Integer> startedReqCodes=new ArrayList<>();',
- 'public final List<Integer> startedReqCodes=new ArrayList<>();\n'
- '  public final List<BroadcastReceiver> registeredReceivers=new ArrayList<>();\n'
+ 'public final List<Integer> startedReqCodes=Collections.synchronizedList(new ArrayList<>());',
+ 'public final List<Integer> startedReqCodes=Collections.synchronizedList(new ArrayList<>());\n'
+ '  public final List<BroadcastReceiver> registeredReceivers=Collections.synchronizedList(new ArrayList<>());\n'
  '  public Intent registerReceiver(BroadcastReceiver r,IntentFilter f){registeredReceivers.add(r);return null;}\n'
  '  public void unregisterReceiver(BroadcastReceiver r){registeredReceivers.remove(r);}\n'
  '  public void dispatchBroadcast(Intent i){for(BroadcastReceiver r:new ArrayList<>(registeredReceivers))r.onReceive(this,i);}'
@@ -504,6 +540,6 @@ svc_prod_names=[
 svc_files += [ROOT/'app/src/main/java/com/pilipala/tvhome'/n for n in svc_prod_names]
 svc_files += [ROOT/'scripts/HomeKeyServiceChecks.java']
 svc_cp=os.pathsep.join([str(svc),str(json_jar),str(ANDROID)])
-subprocess.run([str(executable(JDK/'bin','javac')),'-encoding','UTF-8','-cp',svc_cp,'-d',str(svc),*[str(p) for p in svc_files]],check=True)
-result=subprocess.run([str(executable(JDK/'bin','java')),f'-Dfixture.dir={svc}','-cp',svc_cp,'com.pilipala.tvhome.HomeKeyServiceChecks'],check=True,capture_output=True,text=True,timeout=30)
+run_checked([str(executable(JDK/'bin','javac')),'-encoding','UTF-8','-cp',svc_cp,'-d',str(svc),*[str(p) for p in svc_files]])
+result=run_checked([str(executable(JDK/'bin','java')),f'-Dfixture.dir={svc}','-cp',svc_cp,'com.pilipala.tvhome.HomeKeyServiceChecks'],timeout=30)
 (svc/'result.txt').write_text(result.stdout,encoding='utf8');print(result.stdout)

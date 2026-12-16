@@ -8,8 +8,12 @@ import android.view.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
 
-/** A launcher card: an installed application or a TV input. */
+/** A launcher card: an installed application, a TV input, or a home folder. */
 final class Tile {
+    static final int KIND_APP = 0;
+    static final int KIND_INPUT = 1;
+    static final int KIND_FOLDER = 2;
+
     String label, id;
     android.content.Intent intent;
     Bitmap artwork;
@@ -17,13 +21,9 @@ final class Tile {
     boolean banner, pinned;
     int tint;
     String glyph;
-    static final float FOCUS_HZ = 22, PRESS_HZ = 32, ROW_HZ = 20;
-    static float zoom(float focusScale,float emphasis,float press){
-        return (1 + focusScale * emphasis) * (1 - .035f * press);
-    }
-    static float lift(float emphasis){return 16 * emphasis;}
-    final MotionSpring emphasis = new MotionSpring(0, FOCUS_HZ, 0.001f);
-    final MotionSpring press = new MotionSpring(0, PRESS_HZ, 0.001f);
+    String inputIcon = InputSourcePolicy.ICON_HDMI;
+    final MotionSpring emphasis = new MotionSpring(0, 22, 0.001f);
+    final MotionSpring press = new MotionSpring(0, 32, 0.001f);
     String displayLabel, coverLabel;
     float displayLabelWidth, coverLabelWidth;
     int customWidth;
@@ -31,7 +31,14 @@ final class Tile {
     int customDepth = -1;
     int customRadius = -1;
     int kind;
-    // 0 installed application, 1 TV input
+    // 0 installed application, 1 TV input, 2 home folder
+    int defaultShelf;
+    // 0 default My Apps, 1 default Inputs, 2 default Other Apps
+    final ArrayList<Tile> folderChildren = new ArrayList<>();
+
+    boolean isFolder() {
+        return kind == KIND_FOLDER;
+    }
 }
 
 /** A horizontal shelf of tiles such as "我的应用" or "输入源". */
@@ -46,6 +53,11 @@ final class Row {
         orderKey = (title.equals("我的应用") || title.equals("TV 应用")) ? "order_tv" : title.equals("输入源") ? "order_inputs"
                 : title.equals("收藏") ? "order_favorites" : "order_other";
     }
+    Row(String title, String symbol, String orderKey) {
+        this.title = title;
+        this.symbol = symbol;
+        this.orderKey = orderKey;
+    }
 }
 
 /** The launcher home screen, drawn by hand on a single full-screen view. */
@@ -53,6 +65,7 @@ final class HomeView extends View {
     private final MainActivity host;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Typeface normal = Typeface.create("sans-serif", Typeface.NORMAL);
+    private final Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
     private final Typeface bold = Typeface.create("sans-serif", Typeface.BOLD);
     private final SimpleDateFormat time = new SimpleDateFormat("HH:mm", Locale.getDefault());
     ArrayList<Row> rows = new ArrayList<>();
@@ -76,8 +89,12 @@ final class HomeView extends View {
         invalidate();
     }
     boolean idleMode;
-    private boolean wakingKey, longPressed;
-    private final CardMover mover;
+    final ControlCenterModel.HomeKeyWakeState keyWake = new ControlCenterModel.HomeKeyWakeState();
+    final CardMover mover;
+    void resetKeyTrackingState() {
+        keyWake.resetForOverlayOrPause();
+        pressSelected(false);
+    }
     boolean isMoving(){
         return mover.active();
     }
@@ -87,29 +104,346 @@ final class HomeView extends View {
     ValueAnimator fade;
     private final RectF rect = new RectF();
     private final RectF iconBounds = new RectF();
+    private final RectF folderCellRect = new RectF();
     private final Path playbackClip = new Path();
+    private final android.view.accessibility.AccessibilityManager accessibilityManager;
     private final Path iconPath = new Path();
     private final Path headerClipPath = new Path();
     private String lastPlaybackTitle, clippedPlaybackTitle = "";
     private String lastPlaybackSource, clippedPlaybackSource = "";
     private final Matrix artworkMatrix = new Matrix();
     private final Paint artworkPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
-    private final MotionSpring section = new MotionSpring(0, Tile.ROW_HZ, 0.001f);
+    private final MotionSpring section = new MotionSpring(0, 20, 0.001f);
     private final Choreographer.FrameCallback motionFrame = this::advanceMotion;
     private boolean motionScheduled;
     private long lastFrameNanos;
+    private final ArrayList<String> slideshowPhotos = new ArrayList<>();
+    private final PhotoSlideshowPolicy.SlideDecodeState slideshowDecode = new PhotoSlideshowPolicy.SlideDecodeState();
+    private boolean slideshowRunning;
+    private int slideshowGeneration;
+    private long slideshowStartMs;
+    private int slideshowLoadedIdx = -1;
+    private int slideshowLoadingIdx = -1;
+    private Bitmap slideshowCurrent;
+    private Bitmap slideshowPrevious;
+    private float slideshowLastScale = PhotoSlideshowPolicy.SCALE_MIN;
+    private float slideshowLastPanX;
+    private float slideshowLastPanY;
+    private float slideshowPrevScale = PhotoSlideshowPolicy.SCALE_MIN;
+    private float slideshowPrevPanX;
+    private float slideshowPrevPanY;
+    private boolean slideshowHasLastTransform;
+    private long slideshowSwappedCycle = -1L;
+    private final Choreographer.FrameCallback slideshowFrame = this::advanceSlideshow;
     private float scale = 1, offsetY;
     private float radius = 70, focusScale = .24f;
     private float labelOpacity;
     private float surfaceStrength;
     private float motionSpeed=1;
+    private float focusDampingRatio=MotionSpring.DAMPING_STEADY;
+    final FocusParallax focusParallax=new FocusParallax();
+    final LaunchTransitionModel launchTransition=new LaunchTransitionModel();
+    private Runnable pendingLaunchAction;
+    private final Runnable launchDispatchWatchdog = this::onLaunchDispatchWatchdogTimeout;
+    final HomeAppearanceCache appearanceCache = new HomeAppearanceCache();
+    private WallpaperLayerView wallpaperLayer;
+    void attachWallpaperLayer(WallpaperLayerView layer) {
+        wallpaperLayer = layer;
+        syncWallpaperLayer();
+    }
+    void setWallpaper(Bitmap next) {
+        wallpaper = next;
+        syncWallpaperLayer();
+    }
+    void syncWallpaperLayer() {
+        if (wallpaperLayer == null) return;
+        float ambient = previewKey == null ? ambientProgress : previewAmbient;
+        if (previewKey == null && host.phone != null && host.phone.ambientPreview()) {
+            ambient = 1f;
+        }
+        boolean recentsActive = (host.recents != null && host.recents.visible)
+                || (previewKey != null && previewRecent >= 0.995f);
+        float desktopVis = previewKey != null ? (1f - previewRecent) : 1f;
+        int dimAlpha = recentsActive ? 0 : Math.round(appearanceCache.dimAlpha(ambient) * desktopVis);
+        wallpaperLayer.update(wallpaper, liveVideoReady, posterOverlayAlpha, dimAlpha);
+        if (!slideshowRunning && ambient <= 0.005f) {
+            wallpaperLayer.clearKenBurns();
+        }
+    }
+
+    private void startPhotoSlideshowIfConfigured() {
+        if (!idleMode || appearanceCache.ambientSource != PhotoSlideshowPolicy.SOURCE_PHOTO_KEN_BURNS
+                || !host.foreground || !isAttachedToWindow()) {
+            stopPhotoSlideshow(true);
+            return;
+        }
+        if (slideshowRunning) return;
+        slideshowRunning = true;
+        final int gen = ++slideshowGeneration;
+        slideshowStartMs = android.os.SystemClock.uptimeMillis();
+        slideshowLoadedIdx = -1;
+        slideshowLoadingIdx = -1;
+        slideshowHasLastTransform = false;
+        slideshowSwappedCycle = -1L;
+        slideshowPhotos.clear();
+        slideshowDecode.reset(0);
+        try {
+            host.slideshowReads.execute(() -> {
+                if (!slideshowRunning || gen != slideshowGeneration || host.isDestroyed()) return;
+                ArrayList<String> uris = new ArrayList<>();
+                if (host.wallpaperLibrary != null) {
+                    for (WallpaperLibrary.Entry entry : host.wallpaperLibrary.list()) {
+                        if (!entry.video) {
+                            java.io.File f = host.wallpaperLibrary.mediaFile(entry);
+                            if (f.isFile()) uris.add(android.net.Uri.fromFile(f).toString());
+                        }
+                    }
+                }
+                if (uris.isEmpty()) {
+                    for (int i = 0; i < WallpaperSource.ASSETS.length; i++) {
+                        uris.add("builtin:" + i);
+                    }
+                }
+                host.handler.post(() -> {
+                    if (!slideshowRunning || gen != slideshowGeneration || host.isDestroyed()) return;
+                    slideshowPhotos.clear();
+                    slideshowPhotos.addAll(uris);
+                    slideshowDecode.reset(slideshowPhotos.size());
+                    slideshowLoadingIdx = slideshowDecode.loadingIndex();
+                    loadSlideAt(0, 0L);
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            slideshowRunning = false;
+            slideshowLoadingIdx = -1;
+            return;
+        }
+        Choreographer.getInstance().postFrameCallback(slideshowFrame);
+    }
+
+    private void stopPhotoSlideshow(boolean releaseBitmaps) {
+        slideshowRunning = false;
+        slideshowGeneration++;
+        slideshowDecode.reset(0);
+        slideshowLoadingIdx = -1;
+        Choreographer.getInstance().removeFrameCallback(slideshowFrame);
+        if (wallpaperLayer != null && releaseBitmaps) {
+            wallpaperLayer.clearKenBurns();
+        }
+        if (releaseBitmaps) {
+            if (slideshowCurrent != null && !slideshowCurrent.isRecycled()) slideshowCurrent.recycle();
+            if (slideshowPrevious != null && slideshowPrevious != slideshowCurrent && !slideshowPrevious.isRecycled()) {
+                slideshowPrevious.recycle();
+            }
+            slideshowCurrent = null;
+            slideshowPrevious = null;
+            slideshowLoadedIdx = -1;
+            slideshowHasLastTransform = false;
+            slideshowSwappedCycle = -1L;
+        }
+    }
+
+    private void advanceSlideshow(long frameNanos) {
+        if (!slideshowRunning || !idleMode || !host.foreground || !isAttachedToWindow()
+                || (host.screensaver != null && host.screensaver.sleepReleased)
+                || appearanceCache.ambientSource != PhotoSlideshowPolicy.SOURCE_PHOTO_KEN_BURNS) {
+            stopPhotoSlideshow(true);
+            return;
+        }
+        if (!slideshowPhotos.isEmpty() && wallpaperLayer != null) {
+            long now = android.os.SystemClock.uptimeMillis();
+            long elapsed = now - slideshowStartMs;
+            PhotoSlideshowPolicy.Frame f = PhotoSlideshowPolicy.evaluate(elapsed, slideshowPhotos.size());
+            loadSlideAt(f.currentIndex, f.cycleIndex);
+            if (slideshowCurrent != null && !slideshowCurrent.isRecycled()) {
+                int targetIdx = slideshowDecode.resolveTargetIndex(f.currentIndex, now);
+                if (targetIdx >= 0 && targetIdx == slideshowDecode.loadedIndex()) {
+                    slideshowLastScale = f.scale;
+                    slideshowLastPanX = f.panXFraction;
+                    slideshowLastPanY = f.panYFraction;
+                    slideshowHasLastTransform = true;
+                    boolean showCrossfade = slideshowPrevious != null && !slideshowPrevious.isRecycled()
+                            && slideshowSwappedCycle == f.cycleIndex && f.crossfadeAlpha < 0.995f;
+                    wallpaperLayer.setKenBurnsFrame(slideshowCurrent,
+                            showCrossfade ? slideshowPrevious : null,
+                            showCrossfade ? f.crossfadeAlpha : 1f,
+                            f.scale, f.panXFraction, f.panYFraction,
+                            slideshowPrevScale, slideshowPrevPanX, slideshowPrevPanY,
+                            ambientProgress);
+                } else {
+                    // Hold current photo smoothly at its last transform while the next slide decodes.
+                    float holdScale = slideshowHasLastTransform ? slideshowLastScale : f.prevScale;
+                    float holdPanX = slideshowHasLastTransform ? slideshowLastPanX : f.prevPanXFraction;
+                    float holdPanY = slideshowHasLastTransform ? slideshowLastPanY : f.prevPanYFraction;
+                    wallpaperLayer.setKenBurnsFrame(slideshowCurrent, null, 1f,
+                            holdScale, holdPanX, holdPanY,
+                            holdScale, holdPanX, holdPanY, ambientProgress);
+                }
+            }
+        }
+        Choreographer.getInstance().postFrameCallback(slideshowFrame);
+    }
+
+    private void loadSlideAt(int desiredIndex, long cycleIndex) {
+        if (slideshowPhotos.isEmpty()) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        final int index = slideshowDecode.beginLoad(desiredIndex, now);
+        if (index < 0 || index >= slideshowPhotos.size()) return;
+        slideshowLoadingIdx = index;
+        final int gen = slideshowGeneration;
+        final String spec = slideshowPhotos.get(index);
+        try {
+            host.slideshowReads.execute(() -> {
+                if (!slideshowRunning || gen != slideshowGeneration || host.isDestroyed()) {
+                    host.handler.post(() -> {
+                        slideshowDecode.onTaskDiscarded(index);
+                        if (slideshowLoadingIdx == index) slideshowLoadingIdx = -1;
+                    });
+                    return;
+                }
+                Bitmap decoded = null;
+                try {
+                    decoded = spec.startsWith("builtin:")
+                            ? WallpaperSource.load(host, "", Integer.parseInt(spec.substring(8)))
+                            : WallpaperSource.load(host, spec, 0);
+                } catch (Throwable ignored) {
+                    decoded = null;
+                }
+                final Bitmap result = decoded;
+                host.handler.post(() -> {
+                    if (!slideshowRunning || gen != slideshowGeneration || host.isDestroyed()) {
+                        if (result != null && !result.isRecycled()) result.recycle();
+                        slideshowDecode.onTaskDiscarded(index);
+                        if (slideshowLoadingIdx == index) slideshowLoadingIdx = -1;
+                        return;
+                    }
+                    if (result != null) {
+                        slideshowDecode.onLoadSuccess(index);
+                        slideshowLoadingIdx = slideshowDecode.loadingIndex();
+                        if (slideshowPrevious != null && slideshowPrevious != slideshowCurrent && !slideshowPrevious.isRecycled()) {
+                            slideshowPrevious.recycle();
+                        }
+                        if (slideshowHasLastTransform) {
+                            slideshowPrevScale = slideshowLastScale;
+                            slideshowPrevPanX = slideshowLastPanX;
+                            slideshowPrevPanY = slideshowLastPanY;
+                        }
+                        slideshowPrevious = slideshowCurrent;
+                        slideshowCurrent = result;
+                        slideshowLoadedIdx = index;
+                        slideshowSwappedCycle = cycleIndex;
+                    } else {
+                        slideshowDecode.onLoadFailure(index, android.os.SystemClock.uptimeMillis());
+                        slideshowLoadingIdx = slideshowDecode.loadingIndex();
+                        loadSlideAt(desiredIndex, cycleIndex);
+                    }
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+            slideshowDecode.onTaskDiscarded(index);
+            if (slideshowLoadingIdx == index) slideshowLoadingIdx = -1;
+        }
+    }
     private final Paint surfacePaint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.DITHER_FLAG);
     private final Paint shadowPaint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG|Paint.DITHER_FLAG);
-    private static final float SHADOW_PAD = 80f;
+    private static final float SHADOW_PAD = 60f;
+    private static final float CONTACT_SHADOW_PAD = 28f;
     private static final float SHADOW_SCALE = 0.5f;
+    private static final Path STAR_ICON_PATH = buildStarIconPath();
+    private static final Path INPUTS_ICON_PATH = buildInputsIconPath();
+
+    private static Path buildStarIconPath() {
+        Path p = new Path();
+        for (int i = 0; i < 10; i++) {
+            double ang = -Math.PI / 2 + i * Math.PI / 5.0;
+            float r = (i % 2 == 0) ? 10.5f : 4.6f;
+            float px = (float) (Math.cos(ang) * r), py = (float) (Math.sin(ang) * r) + .6f;
+            if (i == 0) p.moveTo(px, py);
+            else p.lineTo(px, py);
+        }
+        p.close();
+        return p;
+    }
+
+    private static Path buildInputsIconPath() {
+        Path p = new Path();
+        p.moveTo(-4, -8);
+        p.lineTo(7, -8);
+        p.quadTo(10, -8, 10, -5);
+        p.lineTo(10, 5);
+        p.quadTo(10, 8, 7, 8);
+        p.lineTo(-4, 8);
+        return p;
+    }
     private static final float CARD_GAP = 30f;
     private static final float SHELF_START_X = 112f;
     private static final int MAX_SHADOW_CACHE = 12;
+    private static final int MAX_ROUNDED_BANNER_CACHE = 24;
+    private static final class RoundedCardKey {
+        final String id;
+        final int artHash, artGen, kind, bw, bh, br, tint, surfPct;
+        final boolean banner;
+        final String label, glyph, inputIcon;
+        RoundedCardKey(Tile tile, int bw, int bh, int br, int surfPct) {
+            this.id = tile.id == null ? "" : tile.id;
+            boolean hasArt = tile.artwork != null && !tile.artwork.isRecycled();
+            this.artHash = hasArt ? System.identityHashCode(tile.artwork) : 0;
+            this.artGen = hasArt ? tile.artwork.getGenerationId() : 0;
+            this.kind = tile.kind;
+            this.banner = tile.banner;
+            this.bw = bw;
+            this.bh = bh;
+            this.br = br;
+            this.tint = tile.tint;
+            this.surfPct = surfPct;
+            this.label = tile.label == null ? "" : tile.label;
+            this.glyph = tile.glyph == null ? "" : tile.glyph;
+            this.inputIcon = tile.inputIcon == null ? "" : tile.inputIcon;
+        }
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof RoundedCardKey)) return false;
+            RoundedCardKey k = (RoundedCardKey) o;
+            return artHash == k.artHash && artGen == k.artGen && kind == k.kind && banner == k.banner
+                    && bw == k.bw && bh == k.bh && br == k.br && tint == k.tint && surfPct == k.surfPct
+                    && id.equals(k.id) && label.equals(k.label) && glyph.equals(k.glyph)
+                    && inputIcon.equals(k.inputIcon);
+        }
+        @Override public int hashCode() {
+            int h = id.hashCode();
+            h = 31 * h + artHash;
+            h = 31 * h + artGen;
+            h = 31 * h + kind;
+            h = 31 * h + (banner ? 1 : 0);
+            h = 31 * h + bw;
+            h = 31 * h + bh;
+            h = 31 * h + br;
+            h = 31 * h + tint;
+            h = 31 * h + surfPct;
+            h = 31 * h + label.hashCode();
+            return h;
+        }
+    }
+    private final LinkedHashMap<RoundedCardKey, Bitmap> roundedCardCache = new LinkedHashMap<RoundedCardKey, Bitmap>(32, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<RoundedCardKey, Bitmap> eldest) {
+            if (size() > MAX_ROUNDED_BANNER_CACHE) {
+                Bitmap b = eldest.getValue();
+                if (b != null && !b.isRecycled()) b.recycle();
+                return true;
+            }
+            return false;
+        }
+    };
+    private final LinkedHashMap<Long, Bitmap> focusedOverlayCache = new LinkedHashMap<Long, Bitmap>(12, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<Long, Bitmap> eldest) {
+            if (size() > 8) {
+                Bitmap b = eldest.getValue();
+                if (b != null && !b.isRecycled()) b.recycle();
+                return true;
+            }
+            return false;
+        }
+    };
     private final LinkedHashMap<Long, Bitmap[]> shadowCache = new LinkedHashMap<Long, Bitmap[]>(16, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<Long, Bitmap[]> eldest) {
             if (size() > MAX_SHADOW_CACHE) {
@@ -125,21 +459,27 @@ final class HomeView extends View {
     private final Matrix surfaceMatrix=new Matrix();
     private final RectF surfaceBounds=new RectF();
     private final LinearGradient surfaceGradient=new LinearGradient(0,0,0,1,
-            new int[]{0x22FFFFFF,0x0CFFFFFF,0x00000000,0x00000000,0x28040A14},new float[]{0,.14f,.28f,.62f,1},Shader.TileMode.CLAMP);
+            DesignTokens.TILE_SURFACE_GRADIENT,new float[]{0,.14f,.28f,.62f,1},Shader.TileMode.CLAMP);
     private final LinearGradient sheenGradient=new LinearGradient(0,0,.78f,.56f,
-            new int[]{0x24FFFFFF,0x0AFFFFFF,0x00000000},new float[]{0,.34f,1},Shader.TileMode.CLAMP);
+            DesignTokens.TILE_SHEEN_GRADIENT,new float[]{0,.34f,1},Shader.TileMode.CLAMP);
     private final LinearGradient rimGradient=new LinearGradient(0,0,0,1,
-            new int[]{0xF4FFFFFF,0x76FFFFFF,0x34FFFFFF},new float[]{0,.45f,1},Shader.TileMode.CLAMP);
+            DesignTokens.TILE_RIM_GRADIENT,new float[]{0,.45f,1},Shader.TileMode.CLAMP);
     private final LinearGradient depthSlabGradient=new LinearGradient(0,0,1,0,
-            new int[]{0x38FFFFFF,0x0CFFFFFF,0x22FFFFFF,0x08FFFFFF,0x34FFFFFF},new float[]{0f,.18f,.50f,.82f,1f},Shader.TileMode.CLAMP);
+            DesignTokens.TILE_DEPTH_GRADIENT,new float[]{0f,.18f,.50f,.82f,1f},Shader.TileMode.CLAMP);
     private final MotionSpring entrance=new MotionSpring(1,15,.001f);
     private final MotionSpring edge=new MotionSpring(0,20,.001f);
     private final MotionSpring headerMenuExpand=new MotionSpring(0,22,.001f);
-    private final MotionSpring[] headerFocus=new MotionSpring[HomeHeaderMenu.LEFT_SLOT_COUNT];
+    private final MotionSpring[] headerFocus={
+        new MotionSpring(0,20,.001f),
+        new MotionSpring(0,20,.001f),
+        new MotionSpring(0,20,.001f),
+        new MotionSpring(0,20,.001f),
+        new MotionSpring(0,20,.001f)
+    };
     private final Paint magicPaint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.DITHER_FLAG);
     private boolean edgeOpen;
     private int edgeSelected;
-    private final String[] edgeItems={"添加应用","编辑当前卡片","卡片外观","时钟与屏保","桌面设置"};
+    private final String[] edgeItems={"添加应用","分组管理","编辑当前卡片","卡片外观","时钟与屏保","桌面设置"};
     void edge(boolean open){
         if(open&&headerMenu.isExpanded()){
             headerMenu.collapseToBrand();
@@ -154,9 +494,10 @@ final class HomeView extends View {
         int action=edgeSelected;
         edge(false);
         if(action==0)host.library.show();
-        else if(action==1)host.tileOptions();
-        else if(action==2)host.appearanceSettings();
-        else if(action==3)host.ambientSettings();
+        else if(action==1)host.navigator.shelfGroups();
+        else if(action==2)host.tileOptions();
+        else if(action==3)host.appearanceSettings();
+        else if(action==4)host.ambientSettings();
         else host.settings();
     }
     private String previewKey;
@@ -165,6 +506,8 @@ final class HomeView extends View {
     private UiMotion previewAmbientMotion, previewRecentMotion, posterRevealMotion;
     private boolean liveVideoReady;
     private float posterOverlayAlpha = 1f;
+    private Runnable firstFrameListener;
+    private boolean firstFrameNotified;
     boolean previewDirty=true;
     private final MotionSpring headerLeft=new MotionSpring(88,26,.05f),headerRight=new MotionSpring(302,26,.05f),headerAlpha=new MotionSpring(0,
             26,.001f);
@@ -188,18 +531,18 @@ final class HomeView extends View {
         headerIconX[0]=Math.round(headerContentLeft[0]+17f);
         headerTextX[0]=Math.round(headerIconX[0]+17f+HEADER_ICON_GAP);
         paint.setTypeface(bold);
-        paint.setTextSize(23);
+        paint.setTextSize(DesignTokens.TEXT_CAPTION);
         float brandWidth=paint.measureText(HomeHeaderMenu.BRAND_LABEL);
         headerChevronX=Math.round(headerTextX[0]+brandWidth+15f);
         headerContentRight[0]=Math.round(headerChevronX+8f);
         headerCollapsedRight=headerContentRight[0]+HEADER_PILL_PAD_X;
         headerDividerX=Math.round(headerCollapsedRight+14f);
 
-        // Settings, all apps, phone, personalization.
-        float[] iconHalf={15f,14f,20f,18f};
+        // Slots 1..4: 桌面设置, Marco 互联, Magic Desktop, 应用管理
+        float[] iconHalf={15f,20f,18f,14f};
         float cursor=headerDividerX+28f;
         paint.setTypeface(normal);
-        paint.setTextSize(23);
+        paint.setTextSize(DesignTokens.TEXT_CAPTION);
         for(int i=1;i<HomeHeaderMenu.LEFT_SLOT_COUNT;i++){
             headerContentLeft[i]=Math.round(cursor);
             headerIconX[i]=Math.round(headerContentLeft[i]+iconHalf[i-1]);
@@ -211,7 +554,7 @@ final class HomeView extends View {
         headerTotalRight=headerContentRight[HomeHeaderMenu.LEFT_SLOT_COUNT-1]+HEADER_PILL_PAD_X;
     }
     private float headerFit(){
-        float available=clockScene.left(host.appearance())-132f-HEADER_ANCHOR_X;
+        float available=clockScene.left(appearanceCache.snapshot())-132f-HEADER_ANCHOR_X;
         float needed=Math.max(1f,headerTotalRight-HEADER_ANCHOR_X);
         return Math.min(1f,Math.max(.72f,available/needed));
     }
@@ -226,21 +569,36 @@ final class HomeView extends View {
             super.invalidate();
         }
     }
+    void setFirstFrameListener(Runnable listener) {
+        firstFrameListener = listener;
+        if (firstFrameNotified && listener != null) {
+            listener.run();
+        }
+    }
+    void coverWithPosterImmediately() {
+        liveVideoReady = false;
+        if (posterRevealMotion != null) {
+            posterRevealMotion.snap(1f);
+        } else {
+            posterOverlayAlpha = 1f;
+        }
+        syncWallpaperLayer();
+    }
     void setLiveVideoReady(boolean ready){
-        if(liveVideoReady==ready)return;
+        if(liveVideoReady==ready && (ready || posterOverlayAlpha >= 0.999f))return;
         liveVideoReady=ready;
         android.util.Log.i("MarcoTV", "HomeView poster overlay ready=" + ready + " posterAlpha=" + posterOverlayAlpha);
         if(posterRevealMotion==null){
             posterRevealMotion=new UiMotion(this,posterOverlayAlpha,18,v->{
                 posterOverlayAlpha=Math.max(0f,Math.min(1f,v));
-                super.invalidate();
+                syncWallpaperLayer();
             });
         }
         if(ready){
             posterRevealMotion.to(0f);
         }else{
             posterRevealMotion.snap(1f);
-            super.invalidate();
+            syncWallpaperLayer();
         }
     }
     @Override public void invalidate(){
@@ -249,7 +607,7 @@ final class HomeView extends View {
     }
     final OverviewRenderer overviewRenderer=new OverviewRenderer(this);
     float wifiAnchorX(){
-        return (getWidth()-1920*Math.min(getWidth()/1920f,getHeight()/1080f))/2+(clockScene.left(host.appearance())-70)*Math.min(getWidth()/1920f,
+        return (getWidth()-1920*Math.min(getWidth()/1920f,getHeight()/1080f))/2+(clockScene.left(appearanceCache.snapshot())-70)*Math.min(getWidth()/1920f,
                 getHeight()/1080f);
     }
     float wifiAnchorY(){
@@ -302,12 +660,14 @@ final class HomeView extends View {
         if(previewAmbientMotion==null){
             previewAmbientMotion=new UiMotion(this,previewAmbient,20,v->{
                 previewAmbient=Math.max(0f,Math.min(1f,v));
+                syncWallpaperLayer();
                 super.invalidate();
             });
         }
         if(previewRecentMotion==null){
             previewRecentMotion=new UiMotion(this,previewRecent,22,v->{
                 previewRecent=Math.max(0f,Math.min(1f,v));
+                syncWallpaperLayer();
                 super.invalidate();
             });
         }
@@ -324,17 +684,20 @@ final class HomeView extends View {
             previewAmbientMotion.to(wantAmbient?1f:0f);
             previewRecentMotion.to(wantRecent?1f:0f);
         }
+        syncWallpaperLayer();
         if(changedScene)invalidate();
     }
     void replayPreview(){
         if(!"ambient_transition".equals(previewKey))return;
         if(previewFade!=null)previewFade.cancel();
         previewAmbient=0;
+        syncWallpaperLayer();
         previewFade=ValueAnimator.ofFloat(0,1);
-        previewFade.setDuration(host.appearance().getInt("ambient_transition",3)*1000L);
+        previewFade.setDuration(appearanceCache.ambientTransitionSeconds*1000L);
         previewFade.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
         previewFade.addUpdateListener(a->{
             previewAmbient=(float)a.getAnimatedValue();
+            syncWallpaperLayer();
             invalidate();
         });
         previewFade.start();
@@ -343,34 +706,66 @@ final class HomeView extends View {
     HomeView(MainActivity host) {
         super(host);
         this.host = host;
+        accessibilityManager = (android.view.accessibility.AccessibilityManager) host.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE);
         mover=new CardMover(host,this);
-        clockScene=new ClockScene(host);
+        clockScene=new ClockScene(host,HomeHierarchyPolicy.DEFAULT_CLOCK_SIZE);
         setFocusable(true);
         setFocusableInTouchMode(true);
+        setBackgroundColor(Color.TRANSPARENT);
         setContentDescription("Marco TV。方向键选择应用，确定键打开，菜单键设置。");
         // Keep the window GPU renderer, without caching the entire animated screen
         // in an extra hardware layer on memory-constrained television GPUs.
         setLayerType(View.LAYER_TYPE_NONE, null);
-        for(int i=0;i<headerFocus.length;i++)headerFocus[i]=new MotionSpring(0,20,.001f);
         measureHeader();
-        refreshAppearance();
+        loadAppearance();
     }
 
     void refreshAppearance() {
-        radius = host.appearance().getInt("card_radius", 32);
-        focusScale = host.appearance().getInt("focus_scale", 16) / 100f;
-        labelOpacity = host.appearance().getInt("label_opacity", host.preferences.getInt("label_mode", 0) == 1 ? 55 : 0) / 100f;
-        surfaceStrength=Math.max(0,Math.min(100,host.appearance().getInt("card_surface",55)))/100f;
-        motionSpeed=UiMotion.speed(this);
-        if(host.drawer!=null)host.drawer.appearanceChanged();
+        loadAppearance();
     }
-    float cardFocusScale(){return focusScale;}
+
+    void loadAppearance() {
+        appearanceCache.setPerformanceAutoTier(host.performanceAutoTier());
+        appearanceCache.reload(host.appearance(), host.preferences);
+        radius = appearanceCache.cardRadius;
+        focusScale = appearanceCache.focusScale;
+        labelOpacity = appearanceCache.labelOpacity;
+        surfaceStrength = appearanceCache.surfaceStrength;
+        motionSpeed = appearanceCache.motionSpeed;
+        focusDampingRatio = appearanceCache.focusDampingRatio;
+        if (appearanceCache.shadowLayers <= 0) recycleShadows();
+        if (!appearanceCache.parallaxEnabled) focusParallax.reset();
+        if (!appearanceCache.effectiveLaunchTransitionEnabled()) cancelLaunchTransition();
+        applyFocusDamping();
+        syncWallpaperLayer();
+    }
+
+    private void applyFocusDamping() {
+        for (Row r : rows) {
+            for (Tile t : r.tiles) {
+                t.emphasis.setDampingRatio(focusDampingRatio);
+            }
+        }
+    }
+
+    void onPreferencesChanged() {
+        appearanceCache.invalidate();
+        loadAppearance();
+        invalidate();
+    }
     void describeFocus() {
         if(host.recents!=null&&host.recents.visible){
             host.recents.describe();
             return;
         }
-        if(mover.active())setContentDescription("移动卡片，"+mover.movingRow.tiles.get(mover.movingRow.selected).label+"，左右移动，确定保存，返回取消");
+        if(mover.active()){
+            String movingLabel = mover.movingRow.tiles.get(mover.movingRow.selected).label;
+            if (mover.isMergeReady() && mover.hoverTargetIndex() >= 0 && mover.hoverTargetIndex() < mover.movingRow.tiles.size()) {
+                setContentDescription("合并预备：与" + mover.mergeTargetLabel() + "合并，确定合并为文件夹，方向键继续移动，返回取消预备");
+            } else {
+                setContentDescription("移动卡片，" + movingLabel + "，左右换位，停留 0.6 秒进入合并预备，确定放下，返回取消");
+            }
+        }
         else if(edgeOpen)setContentDescription("分类操作栏，"+edgeItems[edgeSelected]);
         else if(row==-2&&host.playback!=null&&host.playback.item!=null) setContentDescription("正在播放，"+host.playback.item.title+"，"+host.playback.item.source);
         else if(row==-1)setContentDescription(headerMenu.describeSelected());
@@ -386,6 +781,8 @@ final class HomeView extends View {
         edge.snap(0);
         headerMenu.collapseToBrand();
         headerMenuExpand.snap(0);
+        focusParallax.reset();
+        cancelLaunchTransition();
         stopMotion();
         row = 0;
         section.snap(0);
@@ -402,7 +799,9 @@ final class HomeView extends View {
 
     void setIdle(boolean value) {
         if (value == idleMode && ((fade != null && fade.isRunning()) || ambientProgress == (value ? 1 : 0))) {
-            if (!value) host.armIdle();
+            if (value) startPhotoSlideshowIfConfigured();
+        else stopPhotoSlideshow(true);
+        if (!value) host.armIdle();
             return;
         }
         idleMode = value;
@@ -413,21 +812,24 @@ final class HomeView extends View {
         host.idleChanged(value);
         if (fade != null) fade.cancel();
         fade = ValueAnimator.ofFloat(ambientProgress, value ? 1 : 0);
-        fade.setDuration(value ? host.appearance().getInt("ambient_transition",3) * 1000L : 400);
+        fade.setDuration(value ? appearanceCache.ambientTransitionSeconds * 1000L : 400);
         fade.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
         fade.addUpdateListener(a -> {
             ambientProgress = (float) a.getAnimatedValue();
             uiAlpha = 1 - Math.min(1, ambientProgress * 4);
+            syncWallpaperLayer();
             invalidate();
         });
         fade.start();
+        if (value) startPhotoSlideshowIfConfigured();
+        else stopPhotoSlideshow(true);
         if (!value) host.armIdle();
     }
 
     void animateFocus() {
         int sel=headerMenu.selected();
-        float left=sel<HomeHeaderMenu.SLOT_WIFI?headerPosition(headerContentLeft[sel]-HEADER_PILL_PAD_X):clockScene.left(host.appearance())-102;
-        float right=sel<HomeHeaderMenu.SLOT_WIFI?headerPosition(headerContentRight[sel]+HEADER_PILL_PAD_X):clockScene.left(host.appearance())-38;
+        float left=sel<HomeHeaderMenu.SLOT_WIFI?headerPosition(headerContentLeft[sel]-HEADER_PILL_PAD_X):clockScene.left(appearanceCache.snapshot())-102;
+        float right=sel<HomeHeaderMenu.SLOT_WIFI?headerPosition(headerContentRight[sel]+HEADER_PILL_PAD_X):clockScene.left(appearanceCache.snapshot())-38;
         if(headerAlpha.value==0){
             headerLeft.snap(left);
             headerRight.snap(right);
@@ -441,7 +843,16 @@ final class HomeView extends View {
         for(int i=0;i<headerFocus.length;i++)headerFocus[i].target(row==-1&&sel==i?1:0);
         for (int i = 0; i < rows.size(); i++) {
             Row r = rows.get(i);
-            for (int j = 0; j < r.tiles.size(); j++) r.tiles.get(j).emphasis.target(i == row && j == r.selected ? 1 : 0);
+            for (int j = 0; j < r.tiles.size(); j++) {
+                Tile t = r.tiles.get(j);
+                float target = i == row && j == r.selected ? 1 : 0;
+                if (appearanceCache.snapFocusScale) {
+                    t.emphasis.snap(target);
+                } else {
+                    t.emphasis.setDampingRatio(focusDampingRatio);
+                    t.emphasis.target(target);
+                }
+            }
         }
         if (!motionScheduled && host.foreground && isAttachedToWindow()) {
             motionScheduled = true;
@@ -452,9 +863,70 @@ final class HomeView extends View {
     }
 
     void enter(){
+        cancelLaunchTransition();
         entrance.snap(0);
         entrance.target(1);
         animateFocus();
+    }
+
+    boolean isFocusedHomeTile(Tile tile) {
+        if (tile == null || row < 0 || row >= rows.size()) return false;
+        Row r = rows.get(row);
+        return r.selected >= 0 && r.selected < r.tiles.size() && r.tiles.get(r.selected) == tile;
+    }
+
+    boolean beginLaunchTransition(Tile tile, Runnable onReady) {
+        if (tile == null || onReady == null) return false;
+        if (!host.foreground || !isAttachedToWindow() || !appearanceCache.effectiveLaunchTransitionEnabled()) return false;
+        if (!isFocusedHomeTile(tile)) return false;
+        int targetRow = row;
+        int targetIndex = rows.get(targetRow).selected;
+        if (!launchTransition.start(targetRow, targetIndex)) return false;
+        pendingLaunchAction = onReady;
+        if (!motionScheduled) {
+            motionScheduled = true;
+            lastFrameNanos = 0;
+            Choreographer.getInstance().postFrameCallback(motionFrame);
+        }
+        invalidate();
+        return true;
+    }
+
+    private void cancelLaunchDispatchWatchdog() {
+        host.handler.removeCallbacks(launchDispatchWatchdog);
+    }
+
+    private void armLaunchDispatchWatchdog() {
+        cancelLaunchDispatchWatchdog();
+        if (launchTransition.shouldArmDispatchWatchdog()) {
+            host.handler.postDelayed(launchDispatchWatchdog, LaunchTransitionModel.DISPATCH_WATCHDOG_TIMEOUT_MS);
+        }
+    }
+
+    private void onLaunchDispatchWatchdogTimeout() {
+        if (launchTransition.expireDispatchWatchdogIfDue(android.os.SystemClock.uptimeMillis())) {
+            pendingLaunchAction = null;
+            Diagnostics.event("LAUNCH_TRANSITION_TIMEOUT");
+            animateFocus();
+            invalidate();
+        }
+    }
+
+    void cancelLaunchTransition() {
+        cancelLaunchDispatchWatchdog();
+        pendingLaunchAction = null;
+        if (launchTransition.isActive()) {
+            launchTransition.cancel();
+            invalidate();
+        }
+    }
+
+    void onActivityPauseLaunchTransition() {
+        cancelLaunchDispatchWatchdog();
+        if (launchTransition.onActivityPause()) {
+            pendingLaunchAction = null;
+            invalidate();
+        }
     }
 
     private void advanceMotion(long frameNanos) {
@@ -462,13 +934,16 @@ final class HomeView extends View {
             motionScheduled = false;
             return;
         }
-        float dt = lastFrameNanos == 0 ? 1f / 60 : Math.min(0.05f, (frameNanos - lastFrameNanos) / 1_000_000_000f);
+        float rawDt = lastFrameNanos == 0 ? 1f / 60 : Math.min(0.05f, (frameNanos - lastFrameNanos) / 1_000_000_000f);
         lastFrameNanos = frameNanos;
-        dt*=motionSpeed;
+        float dt = rawDt * motionSpeed;
         boolean moving = section.step(dt);
         moving|=edge.step(dt);
         moving|=entrance.step(dt);
         moving|=headerMenuExpand.step(dt);
+        moving|=focusParallax.step(dt);
+        boolean launchMoving = launchTransition.step(rawDt);
+        moving |= launchMoving;
         for(MotionSpring focus:headerFocus)moving|=focus.step(dt);
         moving|=headerLeft.step(dt);
         moving|=headerRight.step(dt);
@@ -481,6 +956,12 @@ final class HomeView extends View {
             }
         }
         invalidate();
+        if (!launchMoving && launchTransition.consumeReady(android.os.SystemClock.uptimeMillis())) {
+            armLaunchDispatchWatchdog();
+            Runnable action = pendingLaunchAction;
+            pendingLaunchAction = null;
+            if (action != null) action.run();
+        }
         if (moving) Choreographer.getInstance().postFrameCallback(motionFrame);
         else {
             motionScheduled = false;
@@ -489,6 +970,14 @@ final class HomeView extends View {
     }
 
     void stopMotion() {
+        stopMotion(false);
+    }
+
+    void stopMotion(boolean keepDispatchedLaunchTransition) {
+        stopPhotoSlideshow(true);
+        focusParallax.reset();
+        if (keepDispatchedLaunchTransition) onActivityPauseLaunchTransition();
+        else cancelLaunchTransition();
         for(Row r:rows)for(Tile t:r.tiles)t.press.snap(0);
         Choreographer.getInstance().removeFrameCallback(motionFrame);
         motionScheduled = false;
@@ -504,6 +993,7 @@ final class HomeView extends View {
         clockScene.release();
         overviewRenderer.detach();
         recycleShadows();
+        clearBannerCache();
         super.onDetachedFromWindow();
     }
 
@@ -535,6 +1025,11 @@ final class HomeView extends View {
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         overviewRenderer.draw(canvas,overview);
+        if (!firstFrameNotified && getWidth() > 0 && getHeight() > 0) {
+            firstFrameNotified = true;
+            Runnable listener = firstFrameListener;
+            if (listener != null) listener.run();
+        }
     }
     void drawScene(Canvas canvas){
         float ambient=previewKey==null?ambientProgress:previewAmbient;
@@ -545,24 +1040,6 @@ final class HomeView extends View {
         }
         scale = Math.min(getWidth() / 1920f, getHeight() / 1080f);
         offsetY = (getHeight() - 1080 * scale) / 2;
-        if (!liveVideoReady || posterOverlayAlpha > 0.005f) {
-            int posterAlpha = liveVideoReady ? Math.round(255 * posterOverlayAlpha) : 255;
-            if (wallpaper != null) {
-                float factor = Math.max(getWidth() / (float) wallpaper.getWidth(), getHeight() / (float) wallpaper.getHeight());
-                float w = wallpaper.getWidth() * factor, h = wallpaper.getHeight() * factor;
-                rect.set((getWidth() - w) / 2, (getHeight() - h) / 2, (getWidth() + w) / 2, (getHeight() + h) / 2);
-                paint.setAlpha(posterAlpha);
-                canvas.drawBitmap(wallpaper, null, rect, paint);
-                paint.setAlpha(255);
-            } else if (posterAlpha >= 254) {
-                canvas.drawColor(Color.BLACK);
-            } else {
-                paint.setShader(null);
-                paint.setStyle(Paint.Style.FILL);
-                paint.setColor(Color.argb(posterAlpha, 0, 0, 0));
-                canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
-            }
-        }
         canvas.save();
         canvas.translate((getWidth() - 1920 * scale) / 2, offsetY);
         canvas.scale(scale, scale);
@@ -577,42 +1054,45 @@ final class HomeView extends View {
             return;
         }
         float desktopVis = previewKey!=null ? (1f - previewRecent) : 1f;
-        int dimAlpha = Math.round(ClockScene.dim(host.appearance(), ambient) * desktopVis);
-        if (dimAlpha > 0) {
-            paint.setColor(Color.argb(dimAlpha, 0, 0, 0));
-            canvas.drawRect(0, 0, 1920, 1080, paint);
-        }
-        android.content.SharedPreferences appearance = host.appearance();
-        int dimPct = appearance.getInt("wallpaper_dim", 10);
+        android.content.SharedPreferences appearance = appearanceCache.snapshot();
+        int dimPct = appearanceCache.wallpaperDim;
         boolean brightHeader = DesktopContrast.isBright(DesktopContrast.effectiveLuminance(wallTopLeftLum, dimPct));
         boolean brightTopRight = DesktopContrast.isBright(DesktopContrast.effectiveLuminance(wallTopRightLum, dimPct));
         desktopBrightShelf = DesktopContrast.isBright(DesktopContrast.effectiveLuminance(wallShelfLum, dimPct));
         // Only the real idle screen drifts; previews and phone previews stay put.
+        float launchOtherAlpha = launchTransition.otherContentAlphaMultiplier();
         if (desktopVis > 0.05f) {
             boolean weatherPreview = previewKey != null && (previewKey.startsWith("weather") || "ambient_weather".equals(previewKey));
             clockScene.setTopRightLuminance(wallTopRightLum);
             clockScene.setWeather(currentWeather, weatherPreview);
-            clockScene.draw(canvas, appearance, ambient, previewKey == null && (host.phone == null || !host.phone.ambientPreview()));
+            if (launchTransition.isActive()) {
+                int clockLayer = canvas.saveLayerAlpha(0, 0, 1920, 340, Math.round(255f * launchOtherAlpha));
+                clockScene.draw(canvas, appearance, ambient, previewKey == null && (host.phone == null || !host.phone.ambientPreview()));
+                canvas.restoreToCount(clockLayer);
+            } else {
+                clockScene.draw(canvas, appearance, ambient, previewKey == null && (host.phone == null || !host.phone.ambientPreview()));
+            }
         }
         contentAlpha *= desktopVis;
         if (contentAlpha > 0.005f) {
+            float chromeAlpha = contentAlpha * launchOtherAlpha;
             float wifiX = clockScene.left(appearance) - 70;
-            int muted = alphaColor(brightTopRight ? 0xC8141A24 : 0xC0FFFFFF, contentAlpha);
+            int muted = alphaColor(brightTopRight ? DesignTokens.HOME_HEADER_MUTED_DARK : DesignTokens.HOME_HEADER_MUTED_LIGHT, chromeAlpha);
             float expand = clamp01(headerMenuExpand.value);
             float fit = headerFit();
             float barRight = headerCollapsedRight + (headerTotalRight - headerCollapsedRight) * expand;
-            if (expand > .005f) {
+            if (HomeHierarchyPolicy.shouldDrawHeaderContainer(expand)) {
                 int bgSave = canvas.save();
                 canvas.translate(HEADER_ANCHOR_X * (1 - fit), 0);
                 canvas.scale(fit, 1);
                 rect.set(HEADER_ANCHOR_X, 72, barRight, 154);
                 paint.setShader(null);
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(alphaColor(0xCC141D29, contentAlpha * expand));
+                paint.setColor(alphaColor(DesignTokens.GLASS_FILL, chromeAlpha * expand));
                 canvas.drawRoundRect(rect, 26, 26, paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(1.5f);
-                paint.setColor(alphaColor(0x36FFFFFF, contentAlpha * expand));
+                paint.setColor(alphaColor(DesignTokens.GLASS_STROKE, chromeAlpha * expand));
                 canvas.drawRoundRect(rect, 26, 26, paint);
                 paint.setStyle(Paint.Style.FILL);
                 canvas.restoreToCount(bgSave);
@@ -622,17 +1102,17 @@ final class HomeView extends View {
                 boolean brightFocusedSlot = !inExpandedBar
                         && ((headerMenu.selected() < HomeHeaderMenu.SLOT_WIFI && brightHeader)
                         || (headerMenu.selected() == HomeHeaderMenu.SLOT_WIFI && brightTopRight));
-                int pillColor = inExpandedBar ? 0x36FFFFFF : (brightFocusedSlot ? 0x22141A24 : 0x28FFFFFF);
+                int pillColor = HomeHierarchyPolicy.headerFocusPillColor(inExpandedBar, brightFocusedSlot);
                 paint.setShader(null);
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(alphaColor(pillColor, contentAlpha * headerAlpha.value));
+                paint.setColor(alphaColor(pillColor, chromeAlpha * headerAlpha.value));
                 rect.set(headerLeft.value, 76, headerRight.value, 150);
-                canvas.drawRoundRect(rect, 22, 22, paint);
+                canvas.drawRoundRect(rect, DesignTokens.RADIUS_M, DesignTokens.RADIUS_M, paint);
                 if (inExpandedBar) {
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(1.2f);
-                    paint.setColor(alphaColor(0x4CFFFFFF, contentAlpha * headerAlpha.value * expand));
-                    canvas.drawRoundRect(rect, 22, 22, paint);
+                    paint.setColor(alphaColor(DesignTokens.GLASS_PILL_EXPANDED_STROKE, chromeAlpha * headerAlpha.value * expand));
+                    canvas.drawRoundRect(rect, DesignTokens.RADIUS_M, DesignTokens.RADIUS_M, paint);
                     paint.setStyle(Paint.Style.FILL);
                 }
             }
@@ -640,22 +1120,22 @@ final class HomeView extends View {
             canvas.translate(HEADER_ANCHOR_X * (1 - fit), 0);
             canvas.scale(fit, 1);
             paint.setTypeface(normal);
-            paint.setTextSize(23);
+            paint.setTextSize(DesignTokens.TEXT_CAPTION);
             float labelBaseline = 113f - (paint.ascent() + paint.descent()) / 2f;
-            float darkBrandWeight = brightHeader ? (1f - expand) : 0f;
-            int brandRgb = blendColor(0xFFFFFFFF, DesktopContrast.INK_COLOR, darkBrandWeight) & 0x00FFFFFF;
+            float darkBrandWeight = HomeHierarchyPolicy.collapsedBrandDarkInkWeight(brightHeader, expand);
+            int brandRgb = blendColor(DesignTokens.TEXT_WHITE, DesktopContrast.INK_COLOR, darkBrandWeight) & DesignTokens.RGB_MASK;
             float brandFocus = clamp01(headerFocus[0].value);
-            int brandColor = alphaColor((Math.round(218 + 37 * brandFocus) << 24) | brandRgb, contentAlpha);
+            int brandColor = alphaColor((Math.round(218 + 37 * brandFocus) << 24) | brandRgb, chromeAlpha);
             brandIcon(canvas, headerIconX[0], 113, brandColor, brandFocus);
-            text(canvas, HomeHeaderMenu.BRAND_LABEL, headerTextX[0], labelBaseline, 23, bold, brandColor, Paint.Align.LEFT);
-            int chevronColor = alphaColor((Math.round(145 + 95 * Math.max(brandFocus, expand)) << 24) | brandRgb, contentAlpha);
+            text(canvas, HomeHeaderMenu.BRAND_LABEL, headerTextX[0], labelBaseline, DesignTokens.TEXT_CAPTION, bold, brandColor, Paint.Align.LEFT);
+            int chevronColor = alphaColor((Math.round(145 + 95 * Math.max(brandFocus, expand)) << 24) | brandRgb, chromeAlpha);
             chevronIcon(canvas, headerChevronX, 113, chevronColor, expand);
             if (host.phone != null && host.phone.active() && expand < 0.4f) {
-                paint.setColor(alphaColor(0xFF9FE0C4, contentAlpha * (1f - expand / 0.4f)));
+                paint.setColor(alphaColor(DesignTokens.ONLINE_DOT, chromeAlpha * (1f - expand / 0.4f)));
                 canvas.drawCircle(headerIconX[0] + 16f, 95f, 4.2f, paint);
             }
             if (expand > .01f) {
-                float itemAlpha = contentAlpha * clamp01((expand - 0.10f) / 0.90f);
+                float itemAlpha = chromeAlpha * clamp01((expand - 0.10f) / 0.90f);
                 int clipSave = canvas.save();
                 headerClipPath.reset();
                 rect.set(HEADER_ANCHOR_X, 72, barRight, 154);
@@ -665,66 +1145,69 @@ final class HomeView extends View {
                 paint.setShader(null);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(1.5f);
-                paint.setColor(alphaColor(0x2EFFFFFF, itemAlpha));
+                paint.setColor(alphaColor(DesignTokens.GLASS_DIVIDER_STRONG, itemAlpha));
                 canvas.drawLine(headerDividerX, 95, headerDividerX, 131, paint);
                 paint.setStyle(Paint.Style.FILL);
                 for (int i = 1; i < HomeHeaderMenu.LEFT_SLOT_COUNT; i++) {
                     float focus = clamp01(headerFocus[i].value);
-                    int color = alphaColor((Math.round(206 + 49 * focus) << 24) | 0xFFFFFF, itemAlpha);
+                    int color = alphaColor((Math.round(206 + 49 * focus) << 24) | DesignTokens.RGB_MASK, itemAlpha);
                     float ix = headerIconX[i], tx = headerTextX[i];
                     if (i == HomeHeaderMenu.SLOT_SETTINGS) {
                         gearIcon(canvas, ix, 113, color, focus);
-                    } else if (i == HomeHeaderMenu.SLOT_ALL_APPS) {
-                        allAppsIcon(canvas, ix, 113, color, focus);
                     } else if (i == HomeHeaderMenu.SLOT_CONNECT) {
                         connectIcon(canvas, ix, 112, color, focus);
                     } else if (i == HomeHeaderMenu.SLOT_MAGIC) {
                         magicIcon(canvas, ix, 112, color, focus);
+                    } else {
+                        allAppsIcon(canvas, ix, 113, color, focus);
                     }
-                    text(canvas, HomeHeaderMenu.EXPANDED_LABELS[i - 1], tx, labelBaseline, 23, normal, color, Paint.Align.LEFT);
+                    text(canvas, HomeHeaderMenu.EXPANDED_LABELS[i - 1], tx, labelBaseline, DesignTokens.TEXT_CAPTION, normal, color, Paint.Align.LEFT);
                 }
                 if (host.phone != null && host.phone.active()) {
                     float connectFocus = clamp01(headerFocus[HomeHeaderMenu.SLOT_CONNECT].value);
-                    paint.setColor(alphaColor(0xFF9FE0C4, itemAlpha));
+                    paint.setColor(alphaColor(DesignTokens.ONLINE_DOT, itemAlpha));
                     canvas.drawCircle(headerIconX[HomeHeaderMenu.SLOT_CONNECT] + 20 + 1.8f * connectFocus, 95 + 1.0f * connectFocus, 4.5f, paint);
                 }
                 canvas.restoreToCount(clipSave);
             }
             canvas.restoreToCount(headerSave);
-            int topRightActive = alphaColor(brightTopRight ? DesktopContrast.INK_COLOR : Color.WHITE, contentAlpha);
-            wifiIcon(canvas, Math.round(wifiX), 113, row == -1 && headerMenu.selected() == HomeHeaderMenu.SLOT_WIFI ? topRightActive : muted);
-            if (mover.active()) shadowText(canvas, "左右移动  ·  确定放下  ·  返回取消", 960, 960, 26, bold, desktopBrightShelf ? DesktopContrast.INK_COLOR : Color.WHITE, Paint.Align.CENTER, 1f);
-            if(host.playback!=null&&host.playback.item!=null)drawPlayback(canvas,contentAlpha);
-            if (rows.isEmpty()) shadowText(canvas, host.allTiles.isEmpty() ? "正在读取应用…" : "没有可见卡片，按菜单键恢复", 112, 480, 34, normal, alphaColor(desktopBrightShelf ? DesktopContrast.INK_COLOR : Color.WHITE,
-                    contentAlpha), Paint.Align.LEFT, contentAlpha);
+            int topRightActive = alphaColor(brightTopRight ? DesktopContrast.INK_COLOR : Color.WHITE, chromeAlpha);
+            wifiIcon(canvas, Math.round(wifiX), 113, row == -1 && headerMenu.selected() == HomeHeaderMenu.SLOT_WIFI ? topRightActive : muted, chromeAlpha);
+            if (mover.active()) {
+                if (mover.isMergeReady()) {
+                    String rawTarget = mover.mergeTargetLabel();
+                    String clippedTarget = rawTarget.isEmpty() ? "" : "「" + clippedLabel(rawTarget, 260f, 24f) + "」";
+                    String moveHint = (clippedTarget.isEmpty() ? "" : "与" + clippedTarget + "合并 · ")
+                            + "确定合并为文件夹 · 方向键继续移动 · 返回取消预备";
+                    rect.set(340f, 926f, 1580f, 992f);
+                    paint.setShader(null);
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(DesignTokens.GLASS_FILL);
+                    canvas.drawRoundRect(rect, 33f, 33f, paint);
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(2f);
+                    paint.setColor(DesignTokens.FOLDER_HOVER_RING);
+                    canvas.drawRoundRect(rect, 33f, 33f, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    shadowText(canvas, moveHint, 960f, 967f, 24f, bold, DesignTokens.TEXT_WHITE, Paint.Align.CENTER, 1f);
+                } else {
+                    String moveHint = "左右换位  ·  停留 0.6 秒进入合并预备  ·  确定放下  ·  返回取消";
+                    shadowText(canvas, moveHint, 960, 960, 26, bold, desktopBrightShelf ? DesktopContrast.INK_COLOR : Color.WHITE, Paint.Align.CENTER, 1f);
+                }
+            }
+            if(host.playback!=null&&host.playback.item!=null)drawPlayback(canvas,chromeAlpha);
+            if (rows.isEmpty()) shadowText(canvas, host.allTiles.isEmpty() ? "正在读取应用…" : "没有可见卡片，按菜单键恢复", 112, 480, DesignTokens.TEXT_HEADLINE, normal, alphaColor(desktopBrightShelf ? DesktopContrast.INK_COLOR : Color.WHITE,
+                    chromeAlpha), Paint.Align.LEFT, chromeAlpha);
             else {
-                // Keep the moving shelves inside the content area, clear of the fixed clock.
+                // Keep the moving shelves inside the content area, clear of the fixed clock,
+                // with continuous distance + per-row Y-coordinate bottom attenuation (zero saveLayer).
+                float centerY = shelfCenterY();
+                float pitch = HomeShelfScrollPolicy.rowPitch(centerY, cardHeight());
+                float edgeAlpha = 1f - edge.value * .35f;
                 int shelfClip = canvas.save();
-                canvas.clipRect(0, 285, 1920, 1068);
-                for (int i = 0; i < rows.size(); i++) {
-                    float distance = i - section.value;
-                    if (Math.abs(distance) < 0.96f) {
-                        float fade = Math.max(0f, 1f - Math.abs(distance) * 1.12f);
-                        float opacity = contentAlpha * fade * fade;
-                        if (opacity > 0.004f) {
-                            canvas.save();
-                            canvas.translate(edge.value*390,0);
-                            drawRow(canvas, rows.get(i), shelfCenterY() + distance * 560, opacity*(1-edge.value*.35f));
-                            canvas.restore();
-                        }
-                    }
-                }
+                canvas.clipRect(0, HomeShelfScrollPolicy.CLIP_TOP, 1920, HomeShelfScrollPolicy.CLIP_BOTTOM);
+                drawVisibleShelves(canvas, centerY, pitch, contentAlpha * edgeAlpha);
                 canvas.restoreToCount(shelfClip);
-                int next = Math.max(0, row) + 1;
-                float rowH = row >= 0 && row < rows.size() ? rowMaxHeight(rows.get(row)) : cardHeight();
-                float bottomLabelY = shelfCenterY() + rowH / 2f + 68f;
-                float nextHintFade = Math.max(0f, Math.min(1f, (945f - bottomLabelY) / 65f));
-                if (next < rows.size() && nextHintFade > 0.01f) {
-                    Row r = rows.get(next);
-                    float nextAlpha = contentAlpha * .34f * nextHintFade;
-                    drawShelfIcon(canvas, r.orderKey, 130, 1000, nextAlpha);
-                    shadowText(canvas, r.title, 166, 1011, 34, bold, alphaColor(desktopBrightShelf ? DesktopContrast.INK_COLOR : Color.WHITE, nextAlpha), Paint.Align.LEFT, nextAlpha);
-                }
             }
             if(edge.value>.002f&&previewKey==null)drawEdge(canvas,contentAlpha);
         }
@@ -739,7 +1222,7 @@ final class HomeView extends View {
     }
 
     private int alphaColor(int color, float a) {
-        return (color & 0x00FFFFFF) | (Math.round(Color.alpha(color) * clamp01(a)) << 24);
+        return (color & DesignTokens.RGB_MASK) | (Math.round(Color.alpha(color) * clamp01(a)) << 24);
     }
 
     private static int blendColor(int from, int to, float t) {
@@ -754,9 +1237,9 @@ final class HomeView extends View {
     private void drawPlayback(Canvas canvas,float opacity) {
         NowPlaying.Item item=host.playback.item;
         rect.set(112,192,742,310);
-        paint.setColor(alphaColor(row==-2?0xF2DCE8EF:0xDD182430,opacity));
+        paint.setColor(alphaColor(row==-2?DesignTokens.PLAYBACK_BG_FOCUS:DesignTokens.PLAYBACK_BG_REST,opacity));
         canvas.drawRoundRect(rect,24,24,paint);
-        int foreground=alphaColor(row==-2?0xFF17232D:0xFFF1F5F8,opacity);
+        int foreground=alphaColor(row==-2?DesignTokens.PLAYBACK_FG_FOCUS:DesignTokens.PLAYBACK_FG_REST,opacity);
         if(item.artwork!=null && !item.artwork.isRecycled()) {
             int save=canvas.save();
             playbackClip.reset();
@@ -777,27 +1260,27 @@ final class HomeView extends View {
         }
         text(canvas,item.playing?"正在播放":"已暂停",238,225,18,bold,foreground,Paint.Align.LEFT);
         text(canvas,clippedPlaybackTitle,238,258,26,bold,foreground,Paint.Align.LEFT);
-        text(canvas,clippedPlaybackSource,238,287,18,normal,alphaColor(row==-2?0xB017232D:0xB0F1F5F8,opacity),Paint.Align.LEFT);
+        text(canvas,clippedPlaybackSource,238,287,18,normal,alphaColor(row==-2?DesignTokens.PLAYBACK_SUB_FOCUS:DesignTokens.PLAYBACK_SUB_REST,opacity),Paint.Align.LEFT);
     }
 
     private void drawEdge(Canvas canvas,float opacity){
         float a=Math.max(0,Math.min(1,edge.value))*opacity;
         canvas.save();
         canvas.translate(-80*(1-edge.value),0);
-        paint.setColor(alphaColor(0xEE17222E,a));
-        rect.set(70,390,438,953);
+        paint.setColor(alphaColor(DesignTokens.EDGE_PANEL_BG,a));
+        rect.set(70,350,438,962);
         canvas.drawRoundRect(rect,28,28,paint);
-        text(canvas,rows.get(Math.max(0,row)).title,100,438,25,bold,alphaColor(0xFFDCE8EE,a),Paint.Align.LEFT);
+        text(canvas,rows.get(Math.max(0,row)).title,100,398,25,bold,alphaColor(DesignTokens.EDGE_TITLE,a),Paint.Align.LEFT);
         for(int i=0;i<edgeItems.length;i++){
-            float y=465+i*78;
+            float y=425+i*78;
             if(i==edgeSelected){
-                paint.setColor(alphaColor(0xFFE4F0F5,a));
+                paint.setColor(alphaColor(DesignTokens.EDGE_FOCUS_BG,a));
                 rect.set(88,y,420,y+65);
                 canvas.drawRoundRect(rect,16,16,paint);
             }
-            text(canvas,edgeItems[i],110,y+42,25,normal,alphaColor(i==edgeSelected?0xFF152331:0xFFCDD7E0,a),Paint.Align.LEFT);
+            text(canvas,edgeItems[i],110,y+42,25,normal,alphaColor(i==edgeSelected?DesignTokens.EDGE_FOCUS_TEXT:DesignTokens.EDGE_REST_TEXT,a),Paint.Align.LEFT);
         }
-        text(canvas,"右键返回卡片",100,916,19,normal,alphaColor(0xFFA1B3C3,a),Paint.Align.LEFT);
+        text(canvas,"右键返回卡片",100,928,19,normal,alphaColor(DesignTokens.EDGE_HINT,a),Paint.Align.LEFT);
         canvas.restore();
     }
 
@@ -811,7 +1294,7 @@ final class HomeView extends View {
 
     private void shadowText(Canvas canvas, String text, float x, float y, float size, Typeface font, int color, Paint.Align align, float shadowOpacity) {
         if (shadowOpacity > 0.01f) {
-            int shadow = DesktopContrast.isDarkInk(color) ? alphaColor(0xB8FFFFFF, shadowOpacity) : alphaColor(0x88000000, shadowOpacity);
+            int shadow = DesktopContrast.isDarkInk(color) ? alphaColor(DesignTokens.HOME_TEXT_SHADOW_LIGHT_BG, shadowOpacity) : alphaColor(DesignTokens.HOME_TEXT_SHADOW_DARK_BG, shadowOpacity);
             text(canvas, text, x, y + (DesktopContrast.isDarkInk(color) ? 1.5f : 2f), size, font, shadow, align);
         }
         text(canvas, text, x, y, size, font, color, align);
@@ -829,34 +1312,34 @@ final class HomeView extends View {
         paint.setShader(null);
         paint.setStrokeCap(Paint.Cap.ROUND);
         paint.setStrokeJoin(Paint.Join.ROUND);
-        // Official MarcoTV 3-layer Purple Stacked Cards brand mark
+        // Official Marco TV 3-layer Purple Stacked Cards brand mark
         // Rear card
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(alphaColor(blendColor(0xAA9E7DF3,0xFF9E7DF3,f),alpha));
+        paint.setColor(alphaColor(blendColor(DesignTokens.ACCENT_REAR_REST,DesignTokens.ACCENT,f),alpha));
         rect.set(-6.5f+spread*0.8f,3.6f+spread,14.8f+spread*0.8f,13.0f+spread);
         canvas.drawRoundRect(rect,3.6f,3.6f,paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(1.2f);
-        paint.setColor(alphaColor(0x99E5D2FF,alpha));
+        paint.setColor(alphaColor(DesignTokens.ACCENT_LILAC_STROKE,alpha));
         canvas.drawRoundRect(rect,3.6f,3.6f,paint);
         // Middle translucent lilac card
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(alphaColor(blendColor(0xC8C7A9FF,0xE8D4BAFF,f),alpha));
+        paint.setColor(alphaColor(blendColor(DesignTokens.ACCENT_MID_REST,DesignTokens.ACCENT_MID_FOCUS,f),alpha));
         rect.set(-11.4f+spread*0.25f,-2.4f+spread*0.3f,13.6f+spread*0.25f,7.8f+spread*0.3f);
         canvas.drawRoundRect(rect,4.0f,4.0f,paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(1.3f);
-        paint.setColor(alphaColor(0xCCFFF8FF,alpha));
+        paint.setColor(alphaColor(DesignTokens.ACCENT_IVORY_STROKE,alpha));
         canvas.drawRoundRect(rect,4.0f,4.0f,paint);
         // Front ivory card
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(alphaColor(blendColor(0xF0FCF7FE,0xFFFFFFFF,f),alpha));
+        paint.setColor(alphaColor(blendColor(DesignTokens.ACCENT_IVORY_REST,DesignTokens.TEXT_WHITE,f),alpha));
         rect.set(-16.2f-spread*0.6f,-12.0f-spread*0.85f,11.4f-spread*0.6f,1.2f-spread*0.85f);
         canvas.drawRoundRect(rect,4.6f,4.6f,paint);
         if(DesktopContrast.isDarkInk(color)){
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(1.2f);
-            paint.setColor(alphaColor(0x44141A24,alpha));
+            paint.setColor(alphaColor(DesignTokens.GLASS_BRAND_DARK_STROKE,alpha));
             canvas.drawRoundRect(rect,4.6f,4.6f,paint);
         }
         canvas.restore();
@@ -871,11 +1354,8 @@ final class HomeView extends View {
         paint.setStrokeJoin(Paint.Join.ROUND);
         paint.setStrokeWidth(2.4f);
         paint.setColor(color);
-        iconPath.reset();
-        iconPath.moveTo(-3.2f,-5.6f);
-        iconPath.lineTo(2.6f,0f);
-        iconPath.lineTo(-3.2f,5.6f);
-        canvas.drawPath(iconPath,paint);
+        canvas.drawLine(-3.2f,-5.6f,2.6f,0f,paint);
+        canvas.drawLine(2.6f,0f,-3.2f,5.6f,paint);
         paint.setStyle(Paint.Style.FILL);
         canvas.restore();
     }
@@ -891,7 +1371,7 @@ final class HomeView extends View {
         // Subtle inner glow when focused
         if(f>0.01f){
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(alphaColor(0x30C4A8FF,alpha*f));
+            paint.setColor(alphaColor(DesignTokens.ACCENT_GLOW_SOFT,alpha*f));
             canvas.drawCircle(0,0,10.5f,paint);
         }
         // 8 crisp radial teeth
@@ -907,7 +1387,7 @@ final class HomeView extends View {
         paint.setStrokeWidth(2.6f);
         canvas.drawCircle(0,0,8.2f,paint);
         paint.setStrokeWidth(2.2f);
-        paint.setColor(blendColor(color,alphaColor(0xFFC4A8FF,alpha),f*0.65f));
+        paint.setColor(blendColor(color,alphaColor(DesignTokens.ACCENT_GLOW,alpha),f*0.65f));
         canvas.drawCircle(0,0,3.4f,paint);
         paint.setStyle(Paint.Style.FILL);
         canvas.restore();
@@ -924,7 +1404,7 @@ final class HomeView extends View {
         // Back card (clean open stroke so it never muddies behind the front card)
         magicPaint.setStyle(Paint.Style.STROKE);
         magicPaint.setStrokeWidth(2.6f);
-        magicPaint.setColor(alphaColor(DesktopContrast.isDarkInk(color)?0x9C141A24:0xBBFFFFFF,alpha));
+        magicPaint.setColor(alphaColor(DesktopContrast.isDarkInk(color)?DesignTokens.HOME_ICON_BACK_DARK:DesignTokens.HOME_ICON_BACK_LIGHT,alpha));
         float bx1=-18-spread,by1=-13-spread,bx2=10-spread,by2=7-spread;
         iconPath.reset();
         iconPath.moveTo(-10+spread,by2);
@@ -939,7 +1419,7 @@ final class HomeView extends View {
         // Front glass card with crisp stroke and sharp 4-point sparkle
         rect.set(-9+spread,-6+spread,18+spread,14+spread);
         magicPaint.setStyle(Paint.Style.FILL);
-        magicPaint.setColor(alphaColor(0xFFC4A8FF,alpha*(0.18f+0.18f*f)));
+        magicPaint.setColor(alphaColor(DesignTokens.ACCENT_GLOW,alpha*(0.18f+0.18f*f)));
         canvas.drawRoundRect(rect,4.5f,4.5f,magicPaint);
         magicPaint.setStyle(Paint.Style.STROKE);
         magicPaint.setStrokeWidth(2.6f);
@@ -982,7 +1462,7 @@ final class HomeView extends View {
         // Open-path TV display leaving clean space for the overlapping phone (no blurry clipRect)
         canvas.save();
         canvas.translate(tvX,tvY);
-        paint.setColor(blendColor(color,alphaColor(darkHeader?0xDD141A24:0xDDFFFFFF,alpha),f*0.5f));
+        paint.setColor(blendColor(color,alphaColor(darkHeader?DesignTokens.HOME_ICON_TV_DARK:DesignTokens.HOME_ICON_TV_LIGHT,alpha),f*0.5f));
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(2.6f);
         iconPath.reset();
@@ -1006,13 +1486,13 @@ final class HomeView extends View {
             float cx=2.5f,cy=0.5f;
             if(w1>0.01f){
                 float r1=3.2f+2.4f*w1;
-                paint.setColor(alphaColor(darkHeader?0xFF6B46C1:0xFFD2BCFF,alpha*w1*0.92f));
+                paint.setColor(alphaColor(darkHeader?DesignTokens.ACCENT_DARK_INK:DesignTokens.ACCENT_WAVE,alpha*w1*0.92f));
                 rect.set(cx-r1,cy-r1,cx+r1,cy+r1);
                 canvas.drawArc(rect,195,60,false,paint);
             }
             if(w2>0.01f){
                 float r2=6.8f+3.4f*w2;
-                paint.setColor(alphaColor(darkHeader?0xFF6B46C1:0xFFD2BCFF,alpha*w2*0.78f));
+                paint.setColor(alphaColor(darkHeader?DesignTokens.ACCENT_DARK_INK:DesignTokens.ACCENT_WAVE,alpha*w2*0.78f));
                 rect.set(cx-r2,cy-r2,cx+r2,cy+r2);
                 canvas.drawArc(rect,195,60,false,paint);
             }
@@ -1022,7 +1502,7 @@ final class HomeView extends View {
         canvas.translate(phoneX,phoneY);
         if(f>0.01f){
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(alphaColor(0x38B694F6,alpha*f));
+            paint.setColor(alphaColor(DesignTokens.ACCENT_LIGHT_GLOW,alpha*f));
             rect.set(5,-6,20,15);
             canvas.drawRoundRect(rect,3.8f,3.8f,paint);
         }
@@ -1043,7 +1523,7 @@ final class HomeView extends View {
         float f=clamp01(focus);
         float alpha=Color.alpha(color)/255f;
         float spacing=10f+1.8f*f;
-        int accent=blendColor(color,alphaColor(DesktopContrast.isDarkInk(color)?0xFF6B46C1:0xFFC4A8FF,alpha),f);
+        int accent=blendColor(color,alphaColor(DesktopContrast.isDarkInk(color)?DesignTokens.ACCENT_DARK_INK:DesignTokens.ACCENT_GLOW,alpha),f);
         canvas.save();
         canvas.translate(Math.round(x),Math.round(y));
         paint.setShader(null);
@@ -1061,8 +1541,24 @@ final class HomeView extends View {
         }
         canvas.restore();
     }
-    private void wifiIcon(Canvas canvas,float x,float y,int color){
-        host.controlCenter.drawStatus(canvas,x,y);
+    private void wifiIcon(Canvas canvas,float x,float y,int color,float alpha){
+        if(host.controlCenter!=null&&host.controlCenter.drawStatus(canvas,x,y,alpha))return;
+        canvas.save();
+        canvas.translate(Math.round(x),Math.round(y));
+        paint.setShader(null);
+        paint.setColor(color);
+        paint.setStyle(Paint.Style.FILL);
+        canvas.drawCircle(0,9,2.8f,paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2.8f);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        for(int i=1;i<=3;i++){
+            float rad=4+i*6.2f;
+            rect.set(-rad,9-rad,rad,9+rad);
+            canvas.drawArc(rect,228,84,false,paint);
+        }
+        paint.setStyle(Paint.Style.FILL);
+        canvas.restore();
     }
     private void drawShelfIcon(Canvas canvas,String orderKey,float x,float y,float opacity){
         canvas.save();
@@ -1071,11 +1567,11 @@ final class HomeView extends View {
         // Sleek frosted glass squircle badge aligned flush at x=112
         rect.set(-18,-18,18,18);
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(alphaColor(desktopBrightShelf?0x22141A24:0x28FFFFFF,opacity));
+        paint.setColor(alphaColor(desktopBrightShelf?DesignTokens.GLASS_PILL_DARK:DesignTokens.GLASS_PILL_LIGHT,opacity));
         canvas.drawRoundRect(rect,10,10,paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(1.5f);
-        paint.setColor(alphaColor(desktopBrightShelf?0x42141A24:0x4EFFFFFF,opacity));
+        paint.setColor(alphaColor(desktopBrightShelf?DesignTokens.GLASS_SHELF_STROKE_DARK:DesignTokens.GLASS_SHELF_STROKE_LIGHT,opacity));
         rect.inset(.75f,.75f);
         canvas.drawRoundRect(rect,9.5f,9.5f,paint);
         paint.setStyle(Paint.Style.FILL);
@@ -1083,7 +1579,7 @@ final class HomeView extends View {
         if("order_tv".equals(orderKey)){
             // Modern 2x2 rounded app deck: 3 crisp ink/white tiles + 1 bright accent tile
             int white=alphaColor(glyphInk,opacity);
-            int accent=alphaColor(desktopBrightShelf?0xFF1688D8:0xFF7AD8FF,opacity);
+            int accent=alphaColor(desktopBrightShelf?DesignTokens.HOME_SHELF_APPS_ACCENT_DARK:DesignTokens.HOME_SHELF_APPS_ACCENT_LIGHT,opacity);
             paint.setColor(white);
             rect.set(-9,-9,-1.5f,-1.5f);
             canvas.drawRoundRect(rect,2.4f,2.4f,paint);
@@ -1095,37 +1591,33 @@ final class HomeView extends View {
             rect.set(1.5f,-9,9,-1.5f);
             canvas.drawRoundRect(rect,2.4f,2.4f,paint);
         }else if("order_favorites".equals(orderKey)){
-            // Crisp 5-point star
-            paint.setColor(alphaColor(desktopBrightShelf?0xFFD98800:0xFFFFE082,opacity));
-            iconPath.reset();
-            for(int i=0;i<10;i++){
-                double ang=-Math.PI/2+i*Math.PI/5.0;
-                float r=(i%2==0)?10.5f:4.6f;
-                float px=(float)(Math.cos(ang)*r),py=(float)(Math.sin(ang)*r)+.6f;
-                if(i==0)iconPath.moveTo(px,py);
-                else iconPath.lineTo(px,py);
-            }
-            iconPath.close();
-            canvas.drawPath(iconPath,paint);
+            // Crisp 5-point star (immutable static Path avoids per-frame PathCache invalidation)
+            paint.setColor(alphaColor(desktopBrightShelf?DesignTokens.HOME_SHELF_STAR_DARK:DesignTokens.HOME_SHELF_STAR_LIGHT,opacity));
+            canvas.drawPath(STAR_ICON_PATH,paint);
         }else if("order_inputs".equals(orderKey)){
-            // Clean signal-in screen icon
+            // Clean signal-in screen icon (immutable static Path avoids per-frame PathCache invalidation)
             paint.setColor(alphaColor(glyphInk,opacity));
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(2.4f);
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);
-            iconPath.reset();
-            iconPath.moveTo(-4,-8);
-            iconPath.lineTo(7,-8);
-            iconPath.quadTo(10,-8,10,-5);
-            iconPath.lineTo(10,5);
-            iconPath.quadTo(10,8,7,8);
-            iconPath.lineTo(-4,8);
-            canvas.drawPath(iconPath,paint);
+            canvas.drawPath(INPUTS_ICON_PATH,paint);
             canvas.drawLine(-10,0,3,0,paint);
             canvas.drawLine(-1,-4,3,0,paint);
             canvas.drawLine(-1,4,3,0,paint);
             paint.setStyle(Paint.Style.FILL);
+        }else if(orderKey!=null&&orderKey.startsWith("order_group:")){
+            // Rounded folder / custom group icon with subtle accent tab
+            int accent=alphaColor(desktopBrightShelf?DesignTokens.ACCENT_DEEP:DesignTokens.ACCENT_LIGHT,opacity);
+            paint.setColor(accent);
+            rect.set(-9,-8.5f,-0.5f,-4f);
+            canvas.drawRoundRect(rect,2f,2f,paint);
+            paint.setColor(alphaColor(glyphInk,opacity));
+            rect.set(-9,-5.5f,9,8.5f);
+            canvas.drawRoundRect(rect,3f,3f,paint);
+            paint.setColor(accent);
+            rect.set(-5.5f,0.5f,5.5f,3.5f);
+            canvas.drawRoundRect(rect,1.5f,1.5f,paint);
         }else{
             // Clean 3x3 mini grid for other apps
             paint.setColor(alphaColor(glyphInk,opacity));
@@ -1181,13 +1673,13 @@ final class HomeView extends View {
     }
 
     float cardWidth(){
-        return 3.2f*Math.max(60,Math.min(160,host.appearance().getInt("card_width",100)));
+        return appearanceCache.cardWidthPx;
     }
     float cardHeight(){
-        return 1.8f*Math.max(70,Math.min(130,host.appearance().getInt("card_height",100)));
+        return appearanceCache.cardHeightPx;
     }
     int cardDepth(){
-        return Math.max(0,Math.min(100,host.appearance().getInt("card_depth",0)));
+        return appearanceCache.cardDepth;
     }
     float tileWidth(Tile t){
         if(t!=null&&t.customWidth>0){
@@ -1232,92 +1724,214 @@ final class HomeView extends View {
         return maxH;
     }
     float shelfCenterY(){
-        float half=cardHeight()/2f,position=Math.max(0,Math.min(100,host.appearance().getInt("card_row_position",75)))/100f;
-        float topY=395f+half,bottomY=960f-half;
-        return topY+(bottomY-topY)*position;
+        return appearanceCache.shelfCenterY();
+    }
+    RectF focusedTileScreenRect() {
+        int vw = getWidth(), vh = getHeight();
+        if (vw <= 0 || vh <= 0 || row < 0 || row >= rows.size()) return null;
+        Row r = rows.get(row);
+        if (r.tiles.isEmpty() || r.selected < 0 || r.selected >= r.tiles.size()) return null;
+        Tile t = r.tiles.get(r.selected);
+        float s = Math.min(vw / 1920f, vh / 1080f);
+        float ox = (vw - 1920f * s) * 0.5f;
+        float oy = (vh - 1080f * s) * 0.5f;
+        float cx = tileCenterX(r, r.selected) - r.scroll.value;
+        float cy = shelfCenterY();
+        float hw = tileWidth(t) * 0.5f;
+        float hh = tileHeight(t) * 0.5f;
+        return new RectF(ox + (cx - hw) * s, oy + (cy - hh) * s, ox + (cx + hw) * s, oy + (cy + hh) * s);
     }
     boolean inShelfTouchBand(float y){
         return y>shelfCenterY()-cardHeight()/2-50&&y<shelfCenterY()+cardHeight()/2+60;
     }
 
-    private void drawRow(Canvas canvas, Row r, float y, float opacity) {
+    private void drawVisibleShelves(Canvas canvas, float centerY, float pitch, float baseOpacity) {
+        for (int i = 0; i < rows.size(); i++) {
+            float distance = i - section.value;
+            Row r = rows.get(i);
+            float rowH = rowMaxHeight(r);
+            float rowY = HomeShelfScrollPolicy.rowCenterY(centerY, distance, pitch);
+            if (!HomeShelfScrollPolicy.isRowVisible(rowY, rowH, distance)) continue;
+            float opacity = baseOpacity * HomeShelfScrollPolicy.effectiveRowOpacity(rowY, rowH, distance);
+            if (opacity <= HomeShelfScrollPolicy.MIN_VISIBLE_OPACITY) continue;
+            canvas.save();
+            canvas.translate(edge.value * 390, 0);
+            drawRow(canvas, i, r, rowY, opacity, distance);
+            canvas.restore();
+        }
+    }
+
+    private void drawRow(Canvas canvas, int rowIndex, Row r, float y, float opacity, float distance) {
         float arrival=Math.max(0,Math.min(1,entrance.value));
         y+=30*(1-arrival);
         opacity*=.65f+.35f*arrival;
+        float launchOther = launchTransition.otherContentAlphaMultiplier();
         float rowMaxH=rowMaxHeight(r);
-        drawShelfIcon(canvas, r.orderKey, 130, y - rowMaxH/2-86, opacity);
+        float titleLift=HomeShelfScrollPolicy.titleLift(distance);
+        float labelScale=HomeShelfScrollPolicy.tileLabelAlphaScale(distance);
+        float shadowScale=HomeShelfScrollPolicy.tileShadowAlphaScale(distance);
+        float detailScale=HomeShelfScrollPolicy.tileDetailAlphaScale(distance);
+        boolean activeRow = rowIndex == row;
+        float rowTitleOpacity = opacity * launchOther * HomeHierarchyPolicy.ROW_TITLE_OPACITY;
+        drawShelfIcon(canvas, r.orderKey, 130, y - rowMaxH/2 - titleLift, rowTitleOpacity);
         int shelfInk = desktopBrightShelf ? DesktopContrast.INK_COLOR : Color.WHITE;
-        shadowText(canvas, r.title, 166, y - rowMaxH/2-75, 34, bold, alphaColor(shelfInk, opacity), Paint.Align.LEFT, opacity);
-        if(r.tiles.isEmpty())shadowText(canvas,"暂无应用，按左键展开菜单添加",112,y,28,normal,alphaColor(desktopBrightShelf?0xCC141A24:0xD6FFFFFF,opacity),Paint.Align.LEFT,opacity);
+        shadowText(canvas, r.title, 166, y - rowMaxH/2 - titleLift + 11f, HomeHierarchyPolicy.ROW_TITLE_SIZE, medium, alphaColor(shelfInk, rowTitleOpacity), Paint.Align.LEFT, rowTitleOpacity);
+        if(r.tiles.isEmpty()){
+            String emptyHint=(r.orderKey!=null&&r.orderKey.startsWith("order_group:"))
+                    ?"该分组暂无应用，按确定键直接挑选应用"
+                    :"暂无应用，按确定键管理应用或分组";
+            shadowText(canvas,emptyHint,112,y,DesignTokens.TEXT_BODY,normal,alphaColor(desktopBrightShelf?DesignTokens.HOME_EMPTY_DARK:DesignTokens.HOME_EMPTY_LIGHT,opacity*launchOther),Paint.Align.LEFT,opacity*launchOther);
+        }
+        boolean rowHovering = mover.isMergeReady() && mover.movingRow == r;
+        int hoverTargetIdx = rowHovering ? mover.hoverTargetIndex() : -1;
+        int hoverMovingIdx = rowHovering ? mover.movingIndex() : -1;
+        float hoverProg = rowHovering ? mover.hoverProgress() : 0f;
         int raised = -1;
-        for (int i = 0; i < r.tiles.size(); i++) if (raised < 0 || r.tiles.get(i).emphasis.value > r.tiles.get(raised).emphasis.value) raised = i;
+        for (int i = 0; i < r.tiles.size(); i++) {
+            if (launchTransition.isTarget(rowIndex, i)) {
+                raised = i;
+                break;
+            }
+            if (rowHovering && i == hoverMovingIdx) {
+                raised = i;
+                break;
+            }
+            if (raised < 0 || r.tiles.get(i).emphasis.value > r.tiles.get(raised).emphasis.value) raised = i;
+        }
         float cursor = SHELF_START_X;
         float raisedX = 0f;
+        float hoverTargetX = 0f;
         for (int i = 0; i < r.tiles.size(); i++) {
             Tile tile = r.tiles.get(i);
             float tw = tileWidth(tile);
             float cx = cursor + tw * 0.5f - r.scroll.value;
             cursor += tw + CARD_GAP;
+            if (i == hoverTargetIdx) hoverTargetX = cx;
             if (i == raised) raisedX = cx;
-            else drawTile(canvas, tile, cx, y, opacity);
+            else drawTile(canvas, rowIndex, i, tile, cx, y, opacity, labelScale, shadowScale, detailScale,
+                    activeRow && i == r.selected, rowHovering && i == hoverTargetIdx, hoverProg);
         }
-        if (raised >= 0) drawTile(canvas, r.tiles.get(raised), raisedX, y, opacity);
+        if (raised >= 0) {
+            float drawX = raisedX;
+            if (rowHovering && raised == hoverMovingIdx && hoverTargetIdx >= 0) {
+                drawX = raisedX + (hoverTargetX - raisedX) * 0.28f;
+            }
+            drawTile(canvas, rowIndex, raised, r.tiles.get(raised), drawX, y, opacity, labelScale, shadowScale, detailScale,
+                    activeRow && raised == r.selected, false, 0f);
+        }
     }
 
-    private void drawTile(Canvas canvas, Tile tile, float x, float shelfY, float opacity) {
+    private void drawTile(Canvas canvas, int rowIndex, int tileIndex, Tile tile, float x, float shelfY,
+                          float opacity, float labelScale, float shadowScale, float detailScale,
+                          boolean isSelectedTile, boolean isFolderHoverTarget, float hoverProgress) {
+        boolean isLaunchTarget = launchTransition.isTarget(rowIndex, tileIndex);
+        float tileLaunchScale = isLaunchTarget ? launchTransition.selectedScaleMultiplier(rowIndex, tileIndex) : 1f;
+        opacity *= isLaunchTarget ? launchTransition.selectedAlphaMultiplier(rowIndex, tileIndex) : launchTransition.otherContentAlphaMultiplier();
+        if (opacity <= 0.002f) return;
         float baseWidth = tileWidth(tile);
         float baseHeight = tileHeight(tile);
         if (x + baseWidth * 0.75f < -120 || x - baseWidth * 0.75f > 2040) return;
+        if (shelfY - baseHeight * 0.6f >= HomeShelfScrollPolicy.CLIP_BOTTOM
+                || shelfY + baseHeight * 0.6f + 96f <= HomeShelfScrollPolicy.CLIP_TOP) return;
         float emphasis = clampedEmphasis(tile);
+        float rawEmphasis = Math.max(-0.08f, Math.min(1.15f, tile.emphasis.value));
         float press = Math.max(0, Math.min(1, tile.press.value));
-        float zoom = Tile.zoom(focusScale,emphasis,press);
-        float y = shelfY - Tile.lift(emphasis);
+        float zoom = (1 + focusScale * rawEmphasis) * (1 - .035f * press) * tileLaunchScale * (isFolderHoverTarget ? (1f + 0.06f * hoverProgress) : 1f);
+        float parallaxEmphasis = isSelectedTile ? emphasis : 0f;
+        float bgPx = appearanceCache.parallaxEnabled ? focusParallax.backgroundOffsetX(parallaxEmphasis) : 0f;
+        float bgPy = appearanceCache.parallaxEnabled ? focusParallax.backgroundOffsetY(parallaxEmphasis) : 0f;
+        float relContentPx = appearanceCache.parallaxEnabled ? focusParallax.relativeContentOffsetX(parallaxEmphasis) : 0f;
+        float relContentPy = appearanceCache.parallaxEnabled ? focusParallax.relativeContentOffsetY(parallaxEmphasis) : 0f;
+        float cardCenterX = x + bgPx;
+        float y = shelfY - 16 * rawEmphasis + bgPy;
         float contentZoom = zoom * Math.min(1f, Math.min(baseWidth / 320f, baseHeight / 180f));
         float w = baseWidth * zoom, h = baseHeight * zoom;
-        if ((emphasis < 0.002f || emphasis > 0.998f) && press < 0.002f) {
-            rect.set(Math.round(x - w / 2), Math.round(y - h / 2), Math.round(x + w / 2), Math.round(y + h / 2));
+        boolean settled = (emphasis < 0.002f || emphasis > 0.998f) && press < 0.002f
+                && !isLaunchTarget
+                && Math.abs(rawEmphasis - emphasis) < 0.001f
+                && Math.abs(bgPx) < 0.05f && Math.abs(bgPy) < 0.05f;
+        if (settled) {
+            rect.set(Math.round(cardCenterX - w / 2), Math.round(y - h / 2), Math.round(cardCenterX + w / 2), Math.round(y + h / 2));
         } else {
-            rect.set(x - w / 2, y - h / 2, x + w / 2, y + h / 2);
+            rect.set(cardCenterX - w / 2, y - h / 2, cardCenterX + w / 2, y + h / 2);
         }
         float baseRad = tileRadius(tile);
         float cardRadius = Math.min(baseRad * zoom, Math.min(w, h) * 0.5f);
-        float depth = tileDepth(tile);
-        float thickness = 18f * depth * zoom;
-        if (surfaceStrength > 0 || depth > 0.005f) {
+        float depth = (appearanceCache.depthLayerEnabled && detailScale > 0.01f) ? tileDepth(tile) : 0f;
+        float thickness = (appearanceCache.depthLayerEnabled && detailScale > 0.01f) ? 18f * depth * zoom : 0f;
+        int shadowLayers = appearanceCache.shadowLayers;
+        if (shadowLayers > 0 && shadowScale > 0.01f && (surfaceStrength > 0 || depth > 0.005f)) {
             // Smooth Gaussian-blurred tvOS floating elevation shadow (cached at 0.5x to avoid banding and per-frame blur cost).
-            float sBase = opacity * Math.max(surfaceStrength, depth * 0.85f);
-            Bitmap[] shadows = ensureShadows(baseWidth, baseHeight, baseRad);
-            float pad = SHADOW_PAD * zoom;
-            drawShadowBitmap(canvas, shadows[0], pad, (7f + 15f * emphasis + 14f * depth) * zoom + thickness * 0.65f, sBase * (0.18f + 0.62f * emphasis));
-            drawShadowBitmap(canvas, shadows[1], pad, (3f + 4.5f * emphasis) * zoom + thickness, sBase * (0.38f + 0.32f * emphasis));
+            float sBase = opacity * shadowScale * Math.max(surfaceStrength, depth * 0.85f);
+            Bitmap[] shadows = ensureShadows(baseWidth, baseHeight, baseRad, shadowLayers);
+            if (shadowLayers >= 2 && emphasis < 0.005f && depth < 0.005f && shadows.length >= 3 && shadows[2] != null && !shadows[2].isRecycled()) {
+                // Single pre-merged rest shadow cuts unfocused card shadow overdraw in half with identical appearance.
+                drawShadowBitmap(canvas, shadows[2], SHADOW_PAD * zoom, 0f, sBase);
+            } else {
+                drawShadowBitmap(canvas, shadows[0], SHADOW_PAD * zoom, (7f + 15f * emphasis + 14f * depth) * zoom + thickness * 0.65f, sBase * (0.18f + 0.62f * emphasis));
+                if (shadowLayers >= 2) {
+                    drawShadowBitmap(canvas, shadows[1], CONTACT_SHADOW_PAD * zoom, (3f + 4.5f * emphasis) * zoom + thickness, sBase * (0.38f + 0.32f * emphasis));
+                }
+            }
         }
         if (thickness > 0.5f) {
+            float depthOpacity = opacity * detailScale;
             surfaceBounds.set(rect.left, rect.top + thickness, rect.right, rect.bottom + thickness);
-            int baseEdge = tile.tint != 0 ? blendColor(tile.tint, 0xFF060B12, 0.55f) : 0xFF0D1521;
-            paint.setColor(alphaColor(baseEdge, opacity * 0.96f));
+            int baseEdge = tile.tint != 0 ? blendColor(tile.tint, DesignTokens.TILE_EDGE_DARK_MIX, 0.55f) : DesignTokens.TILE_EDGE_DEFAULT;
+            paint.setColor(alphaColor(baseEdge, depthOpacity * 0.96f));
             canvas.drawRoundRect(surfaceBounds, cardRadius, cardRadius, paint);
             surfaceMatrix.setScale(surfaceBounds.width(), surfaceBounds.height());
             surfaceMatrix.postTranslate(surfaceBounds.left, surfaceBounds.top);
             depthSlabGradient.setLocalMatrix(surfaceMatrix);
             surfacePaint.setShader(depthSlabGradient);
-            surfacePaint.setAlpha(Math.round(255 * opacity * (0.35f + 0.45f * depth)));
+            surfacePaint.setAlpha(Math.round(255 * depthOpacity * (0.35f + 0.45f * depth)));
             canvas.drawRoundRect(surfaceBounds, cardRadius, cardRadius, surfacePaint);
             surfacePaint.setShader(null);
             surfaceBounds.inset(0.8f * zoom, 0.8f * zoom);
             surfacePaint.setStyle(Paint.Style.STROKE);
             surfacePaint.setStrokeWidth(1.2f * zoom);
-            surfacePaint.setColor(alphaColor(0x46FFFFFF, opacity * (0.4f + 0.6f * emphasis)));
+            surfacePaint.setColor(alphaColor(DesignTokens.TILE_EDGE_STROKE, depthOpacity * (0.4f + 0.6f * emphasis)));
             canvas.drawRoundRect(surfaceBounds, Math.max(0, cardRadius - 0.8f * zoom), Math.max(0, cardRadius - 0.8f * zoom), surfacePaint);
             surfacePaint.setStyle(Paint.Style.FILL);
         }
-        paint.setColor(alphaColor(tile.tint != 0 ? tile.tint : tile.banner ? Color.BLACK : 0xFF243541, opacity));
-        canvas.drawRoundRect(rect, cardRadius, cardRadius, paint);
-        if (tile.artwork != null) {
+        boolean usePrebakedCard = !isFolderHoverTarget && !tile.isFolder() && detailScale > 0.01f;
+        Bitmap prebakedCard = usePrebakedCard
+                ? ensurePrebakedRestingCard(tile, baseWidth, baseHeight, baseRad, surfaceStrength)
+                : null;
+        if (prebakedCard != null) {
+            artworkPaint.setShader(null);
+            artworkPaint.setAlpha(Math.round(255 * opacity));
+            canvas.drawBitmap(prebakedCard, null, rect, artworkPaint);
+            if (surfaceStrength > 0f && emphasis > 0.01f && detailScale > 0.01f) {
+                Bitmap focusOverlay = ensureFocusedOverlay(baseWidth, baseHeight, baseRad, appearanceCache.sheenEnabled);
+                if (focusOverlay != null) {
+                    surfacePaint.setShader(null);
+                    surfacePaint.setStyle(Paint.Style.FILL);
+                    surfacePaint.setAlpha(Math.round(255f * opacity * detailScale * surfaceStrength * emphasis));
+                    canvas.drawBitmap(focusOverlay, null, rect, surfacePaint);
+                }
+            }
+        } else {
+        boolean isOpaqueInputTile = !tile.isFolder() && tile.tint == 0
+                && (tile.artwork == null || tile.artwork.isRecycled())
+                && tile.kind == 1;
+        boolean skipOpaqueBannerBase = isOpaqueInputTile
+                || (!tile.isFolder() && tile.tint == 0
+                        && tile.artwork != null && !tile.artwork.isRecycled()
+                        && tile.banner && !tile.artwork.hasAlpha());
+        if (!skipOpaqueBannerBase) {
+            paint.setColor(alphaColor(tile.tint != 0 ? tile.tint : tile.banner ? Color.BLACK : DesignTokens.TILE_FALLBACK_BG, opacity));
+            canvas.drawRoundRect(rect, cardRadius, cardRadius, paint);
+        }
+        if (tile.isFolder()) {
+            drawFolderTileContent(canvas, tile, cardRadius, contentZoom, opacity, relContentPx, relContentPy);
+        } else if (tile.artwork != null && !tile.artwork.isRecycled()) {
             if (tile.banner) {
                 if (tile.shader == null) tile.shader = new BitmapShader(tile.artwork, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-                float fit = Math.max(rect.width() / tile.artwork.getWidth(), rect.height() / tile.artwork.getHeight()) * (1f + 0.028f * emphasis);
+                float fit = Math.max(rect.width() / tile.artwork.getWidth(), rect.height() / tile.artwork.getHeight()) * (1f + 0.045f * emphasis);
                 artworkMatrix.setScale(fit, fit);
-                artworkMatrix.postTranslate(rect.centerX() - tile.artwork.getWidth() * fit / 2, rect.centerY() - tile.artwork.getHeight() * fit / 2);
+                artworkMatrix.postTranslate(rect.centerX() - tile.artwork.getWidth() * fit / 2 + relContentPx,
+                        rect.centerY() - tile.artwork.getHeight() * fit / 2 + relContentPy);
                 tile.shader.setLocalMatrix(artworkMatrix);
                 artworkPaint.setShader(tile.shader);
                 artworkPaint.setAlpha(Math.round(255 * opacity));
@@ -1325,30 +1939,42 @@ final class HomeView extends View {
                 artworkPaint.setShader(null);
             } else {
                 float size = 116 * contentZoom;
-                iconBounds.set(rect.centerX() - size / 2, rect.centerY() - size / 2, rect.centerX() + size / 2, rect.centerY() + size / 2);
+                iconBounds.set(rect.centerX() - size / 2 + relContentPx, rect.centerY() - size / 2 + relContentPy,
+                        rect.centerX() + size / 2 + relContentPx, rect.centerY() + size / 2 + relContentPy);
                 artworkPaint.setAlpha(Math.round(255 * opacity));
                 canvas.drawBitmap(tile.artwork, null, iconBounds, artworkPaint);
             }
         } else if (tile.tint != 0) {
-            icon(canvas, tile.glyph, rect.centerX(), rect.centerY() - 20 * contentZoom, 60 * contentZoom, alphaColor(0xB8FFFFFF, opacity));
+            if (tile.kind == 1) {
+                InputIconDrawable.drawGlyph(canvas, tile.inputIcon, rect.centerX() + relContentPx, rect.centerY() - 20 * contentZoom + relContentPy, 68 * contentZoom, alphaColor(DesignTokens.TILE_COVER_GLYPH, opacity), paint, iconBounds, iconPath);
+            } else {
+                icon(canvas, tile.glyph, rect.centerX() + relContentPx, rect.centerY() - 20 * contentZoom + relContentPy, 60 * contentZoom, alphaColor(DesignTokens.TILE_COVER_GLYPH, opacity));
+            }
             float coverMax = Math.max(100f, baseWidth - 85f);
             if (tile.coverLabel == null || Math.abs(tile.coverLabelWidth - coverMax) > 1f) {
                 tile.coverLabelWidth = coverMax;
-                tile.coverLabel = clippedLabel(tile.label, coverMax, 28);
+                tile.coverLabel = clippedLabel(tile.label, coverMax, DesignTokens.TEXT_BODY);
             }
-            text(canvas, tile.coverLabel, rect.centerX(), rect.centerY() + 48 * contentZoom, 28 * contentZoom, bold, alphaColor(Color.WHITE, opacity), Paint.Align.CENTER);
-        } else icon(canvas, tile.kind == 1 ? "\ue333" : "\ue859", rect.centerX(), rect.centerY(), 112 * contentZoom, alphaColor(Color.WHITE, opacity));
-        if (surfaceStrength > 0) {
+            canvas.save();
+            canvas.translate(rect.centerX() + relContentPx, rect.centerY() + 48 * contentZoom + relContentPy);
+            canvas.scale(contentZoom, contentZoom);
+            text(canvas, tile.coverLabel, 0f, 0f, DesignTokens.TEXT_BODY, bold, alphaColor(Color.WHITE, opacity), Paint.Align.CENTER);
+            canvas.restore();
+        } else if (tile.kind == 1) {
+            InputIconDrawable.drawInputTile(canvas, rect, cardRadius, contentZoom, tile.inputIcon, tile.label, opacity, relContentPx, relContentPy, paint, iconBounds, iconPath, bold);
+        } else icon(canvas, "\ue859", rect.centerX() + relContentPx, rect.centerY() + relContentPy, 112 * contentZoom, alphaColor(Color.WHITE, opacity));
+        if (surfaceStrength > 0 && detailScale > 0.01f) {
+            float surfOpacity = opacity * detailScale;
             surfaceMatrix.setScale(rect.width(), rect.height());
             surfaceMatrix.postTranslate(rect.left, rect.top);
             surfaceGradient.setLocalMatrix(surfaceMatrix);
             surfacePaint.setShader(surfaceGradient);
-            surfacePaint.setAlpha(Math.round(255 * opacity * surfaceStrength));
+            surfacePaint.setAlpha(Math.round(255 * surfOpacity * surfaceStrength));
             canvas.drawRoundRect(rect, cardRadius, cardRadius, surfacePaint);
-            if (emphasis > 0.01f) {
+            if (appearanceCache.sheenEnabled && emphasis > 0.01f) {
                 sheenGradient.setLocalMatrix(surfaceMatrix);
                 surfacePaint.setShader(sheenGradient);
-                surfacePaint.setAlpha(Math.round(255 * opacity * surfaceStrength * emphasis));
+                surfacePaint.setAlpha(Math.round(255 * surfOpacity * surfaceStrength * emphasis));
                 canvas.drawRoundRect(rect, cardRadius, cardRadius, surfacePaint);
             }
             surfacePaint.setShader(null);
@@ -1361,55 +1987,197 @@ final class HomeView extends View {
             surfacePaint.setShader(rimGradient);
             surfacePaint.setStyle(Paint.Style.STROKE);
             surfacePaint.setStrokeWidth(stroke);
-            surfacePaint.setAlpha(Math.round(255 * opacity * surfaceStrength * (0.28f + 0.72f * emphasis)));
+            surfacePaint.setAlpha(Math.round(255 * surfOpacity * surfaceStrength * (0.28f + 0.72f * emphasis)));
             canvas.drawRoundRect(surfaceBounds, Math.max(0, cardRadius - inset), Math.max(0, cardRadius - inset), surfacePaint);
             surfacePaint.setShader(null);
             surfacePaint.setStyle(Paint.Style.FILL);
         }
-        if (emphasis > .005f || labelOpacity > 0) {
+        }
+        if (isFolderHoverTarget) {
+            paint.setShader(null);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(alphaColor(DesignTokens.FOLDER_HOVER_FILL, opacity));
+            canvas.drawRoundRect(rect, cardRadius, cardRadius, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(4.5f * zoom);
+            paint.setColor(alphaColor(DesignTokens.FOLDER_HOVER_RING, opacity));
+            canvas.drawRoundRect(rect, cardRadius, cardRadius, paint);
+            float ringR = 26f * contentZoom;
+            float ringCx = rect.centerX();
+            float ringCy = rect.centerY();
+            iconBounds.set(ringCx - ringR, ringCy - ringR, ringCx + ringR, ringCy + ringR);
+            paint.setStrokeWidth(5f * contentZoom);
+            paint.setColor(alphaColor(DesignTokens.FOLDER_HOVER_RING_TRACK, opacity));
+            canvas.drawCircle(ringCx, ringCy, ringR, paint);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setColor(alphaColor(DesignTokens.FOLDER_HOVER_RING, opacity));
+            canvas.drawArc(iconBounds, -90f, 360f * clamp01(hoverProgress), false, paint);
+            paint.setStyle(Paint.Style.FILL);
+            canvas.save();
+            canvas.translate(ringCx, ringCy + 7f * contentZoom);
+            canvas.scale(contentZoom, contentZoom);
+            text(canvas, "合并", 0f, 0f, 18f, bold,
+                    alphaColor(DesignTokens.TEXT_WHITE, opacity), Paint.Align.CENTER);
+            canvas.restore();
+        }
+        if (labelScale > 0.005f && (emphasis > .005f || labelOpacity > 0)) {
             float labelMax = Math.max(120f, baseWidth - 20f);
             if (tile.displayLabel == null || Math.abs(tile.displayLabelWidth - labelMax) > 1f) {
                 tile.displayLabelWidth = labelMax;
-                tile.displayLabel = clippedLabel(tile.label, labelMax, 36);
+                tile.displayLabel = clippedLabel(tile.label, labelMax, HomeHierarchyPolicy.FOCUS_TILE_LABEL_SIZE);
             }
-            float textAlpha = opacity * (labelOpacity + (1 - labelOpacity) * emphasis);
-            shadowText(canvas, tile.displayLabel, Math.max(112, x - baseWidth / 2f), shelfY + baseHeight / 2 + thickness * 0.85f + 68 - 4 * emphasis, 36, bold,
+            float textAlpha = opacity * labelScale * (labelOpacity + (1 - labelOpacity) * emphasis);
+            shadowText(canvas, tile.displayLabel, Math.max(112, x - baseWidth / 2f), shelfY + baseHeight / 2 + thickness * 0.85f + 68 - 4 * emphasis, HomeHierarchyPolicy.FOCUS_TILE_LABEL_SIZE, bold,
                     alphaColor(desktopBrightShelf ? DesktopContrast.INK_COLOR : Color.WHITE, textAlpha), Paint.Align.LEFT, textAlpha);
         }
     }
 
-    private Bitmap[] ensureShadows(float baseWidth, float baseHeight, float baseRadius) {
+    private void drawFolderTileContent(Canvas canvas, Tile folder, float cardRadius, float contentZoom,
+                                       float opacity, float relPx, float relPy) {
+        paint.setShader(null);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(alphaColor(DesignTokens.FOLDER_TILE_BG, opacity));
+        canvas.drawRoundRect(rect, cardRadius, cardRadius, paint);
+
+        float padX = Math.max(10f, rect.width() * 0.065f);
+        float padY = Math.max(8f, rect.height() * 0.085f);
+        float gap = Math.max(6f, Math.min(rect.width(), rect.height()) * 0.055f);
+        float cellW = Math.max(4f, (rect.width() - padX * 2f - gap) * 0.5f);
+        float cellH = Math.max(4f, (rect.height() - padY * 2f - gap) * 0.5f);
+        float cellRad = Math.min(12f * contentZoom, Math.min(cellW, cellH) * 0.28f);
+
+        for (int idx = 0; idx < 4; idx++) {
+            int col = idx % 2;
+            int rIdx = idx / 2;
+            float left = rect.left + padX + col * (cellW + gap) + relPx * 0.5f;
+            float top = rect.top + padY + rIdx * (cellH + gap) + relPy * 0.5f;
+            folderCellRect.set(left, top, left + cellW, top + cellH);
+
+            if (idx < folder.folderChildren.size()) {
+                Tile child = folder.folderChildren.get(idx);
+                boolean skipChildBase = child.tint == 0 && child.artwork != null && !child.artwork.isRecycled()
+                        && child.banner && !child.artwork.hasAlpha();
+                if (!skipChildBase) {
+                    int fill = child.tint != 0 ? child.tint : (child.banner ? Color.BLACK : DesignTokens.TILE_FALLBACK_BG);
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(alphaColor(fill, opacity));
+                    canvas.drawRoundRect(folderCellRect, cellRad, cellRad, paint);
+                }
+
+                if (child.artwork != null && !child.artwork.isRecycled()) {
+                    artworkPaint.setAlpha(Math.round(255f * opacity));
+                    if (child.banner) {
+                        if (child.shader == null) {
+                            child.shader = new BitmapShader(child.artwork, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                        }
+                        float fit = Math.max(cellW / child.artwork.getWidth(), cellH / child.artwork.getHeight());
+                        artworkMatrix.setScale(fit, fit);
+                        artworkMatrix.postTranslate(folderCellRect.centerX() - child.artwork.getWidth() * fit * 0.5f,
+                                folderCellRect.centerY() - child.artwork.getHeight() * fit * 0.5f);
+                        child.shader.setLocalMatrix(artworkMatrix);
+                        artworkPaint.setShader(child.shader);
+                        canvas.drawRoundRect(folderCellRect, cellRad, cellRad, artworkPaint);
+                        artworkPaint.setShader(null);
+                    } else {
+                        artworkPaint.setShader(null);
+                        float side = Math.min(cellW, cellH) * 0.68f;
+                        iconBounds.set(folderCellRect.centerX() - side * 0.5f, folderCellRect.centerY() - side * 0.5f,
+                                folderCellRect.centerX() + side * 0.5f, folderCellRect.centerY() + side * 0.5f);
+                        canvas.drawBitmap(child.artwork, null, iconBounds, artworkPaint);
+                    }
+                } else if (child.kind == Tile.KIND_INPUT) {
+                    InputIconDrawable.drawGlyph(canvas, child.inputIcon, folderCellRect.centerX(), folderCellRect.centerY(),
+                            Math.min(cellW, cellH) * 0.56f, alphaColor(DesignTokens.TEXT_WHITE, opacity), paint, iconBounds, iconPath);
+                } else {
+                    icon(canvas, child.glyph != null ? child.glyph : "\ue859", folderCellRect.centerX(), folderCellRect.centerY(),
+                            Math.min(cellW, cellH) * 0.52f, alphaColor(DesignTokens.TEXT_WHITE, opacity));
+                }
+            } else {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(alphaColor(DesignTokens.FOLDER_EMPTY_SLOT, opacity));
+                canvas.drawRoundRect(folderCellRect, cellRad, cellRad, paint);
+            }
+        }
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(1.5f * contentZoom);
+        paint.setColor(alphaColor(DesignTokens.FOLDER_TILE_STROKE, opacity));
+        canvas.drawRoundRect(rect, cardRadius, cardRadius, paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        if (folder.folderChildren.size() > 4) {
+            String badge = "+" + (folder.folderChildren.size() - 4);
+            float bw = 44f * contentZoom;
+            float bh = 24f * contentZoom;
+            iconBounds.set(rect.right - padX - bw, rect.bottom - padY - bh, rect.right - padX, rect.bottom - padY);
+            paint.setColor(alphaColor(DesignTokens.FOLDER_COUNT_BG, opacity));
+            canvas.drawRoundRect(iconBounds, bh * 0.5f, bh * 0.5f, paint);
+            canvas.save();
+            canvas.translate(iconBounds.centerX(), iconBounds.centerY() + 6f * contentZoom);
+            canvas.scale(contentZoom, contentZoom);
+            text(canvas, badge, 0f, 0f, 16f, bold, alphaColor(DesignTokens.TEXT_WHITE, opacity), Paint.Align.CENTER);
+            canvas.restore();
+        }
+    }
+
+    private Bitmap[] ensureShadows(float baseWidth, float baseHeight, float baseRadius, int layers) {
         int bw = Math.max(60, Math.round(baseWidth));
         int bh = Math.max(40, Math.round(baseHeight));
         int br = Math.max(0, Math.round(Math.min(baseRadius, Math.min(bw, bh) * 0.5f)));
         long key = (((long) bw) << 32) | (((long) bh) << 16) | (br & 0xFFFFL);
         Bitmap[] cached = shadowCache.get(key);
+        boolean needSecond = layers >= 2;
         if (cached != null && cached[0] != null && !cached[0].isRecycled()
-                && cached[1] != null && !cached[1].isRecycled()) {
+                && (!needSecond || (cached.length >= 3 && cached[1] != null && !cached[1].isRecycled()
+                        && cached[2] != null && !cached[2].isRecycled()))) {
             return cached;
         }
-        Bitmap[] pair = new Bitmap[]{
-                renderShadowBitmap(bw, bh, br, 30f, 8f, 6f, 0x9A030712),
-                renderShadowBitmap(bw, bh, br, 11f, 2f, 2f, 0x78030712)
-        };
-        shadowCache.put(key, pair);
-        return pair;
+        Bitmap first = (cached != null && cached[0] != null && !cached[0].isRecycled())
+                ? cached[0]
+                : renderShadowBitmap(bw, bh, br, SHADOW_PAD, 30f, 8f, 6f, DesignTokens.TILE_SHADOW_AMBIENT);
+        Bitmap second = needSecond
+                ? ((cached != null && cached.length >= 2 && cached[1] != null && !cached[1].isRecycled())
+                    ? cached[1]
+                    : renderShadowBitmap(bw, bh, br, CONTACT_SHADOW_PAD, 11f, 2f, 2f, DesignTokens.TILE_SHADOW_CONTACT))
+                : (cached != null && cached.length >= 2 ? cached[1] : null);
+        Bitmap combinedRest = needSecond
+                ? ((cached != null && cached.length >= 3 && cached[2] != null && !cached[2].isRecycled())
+                    ? cached[2]
+                    : renderMergedRestShadow(bw, bh, first, second))
+                : (cached != null && cached.length >= 3 ? cached[2] : null);
+        Bitmap[] triple = new Bitmap[]{first, second, combinedRest};
+        shadowCache.put(key, triple);
+        return triple;
     }
 
-    private static Bitmap renderShadowBitmap(int baseWidth, int baseHeight, int baseRadius, float blurRadius,
+    private static Bitmap renderMergedRestShadow(int baseWidth, int baseHeight, Bitmap ambient, Bitmap contact) {
+        int w = Math.max(1, Math.round((baseWidth + SHADOW_PAD * 2f) * SHADOW_SCALE));
+        int h = Math.max(1, Math.round((baseHeight + SHADOW_PAD * 2f) * SHADOW_SCALE));
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+        p.setAlpha(Math.round(255f * 0.18f));
+        c.drawBitmap(ambient, 0f, 7f * SHADOW_SCALE, p);
+        p.setAlpha(Math.round(255f * 0.38f));
+        float padDiff = (SHADOW_PAD - CONTACT_SHADOW_PAD) * SHADOW_SCALE;
+        c.drawBitmap(contact, padDiff, padDiff + 3f * SHADOW_SCALE, p);
+        return bmp;
+    }
+
+    private static Bitmap renderShadowBitmap(int baseWidth, int baseHeight, int baseRadius, float pad, float blurRadius,
             float insetX, float insetY, int color) {
-        int bw = Math.max(1, Math.round((baseWidth + SHADOW_PAD * 2f) * SHADOW_SCALE));
-        int bh = Math.max(1, Math.round((baseHeight + SHADOW_PAD * 2f) * SHADOW_SCALE));
+        int bw = Math.max(1, Math.round((baseWidth + pad * 2f) * SHADOW_SCALE));
+        int bh = Math.max(1, Math.round((baseHeight + pad * 2f) * SHADOW_SCALE));
         Bitmap bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(bmp);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
         p.setColor(color);
         p.setMaskFilter(new BlurMaskFilter(Math.max(1f, blurRadius * SHADOW_SCALE), BlurMaskFilter.Blur.NORMAL));
         RectF shape = new RectF(
-                (SHADOW_PAD + insetX) * SHADOW_SCALE,
-                (SHADOW_PAD + insetY) * SHADOW_SCALE,
-                (SHADOW_PAD + baseWidth - insetX) * SHADOW_SCALE,
-                (SHADOW_PAD + baseHeight - insetY) * SHADOW_SCALE);
+                (pad + insetX) * SHADOW_SCALE,
+                (pad + insetY) * SHADOW_SCALE,
+                (pad + baseWidth - insetX) * SHADOW_SCALE,
+                (pad + baseHeight - insetY) * SHADOW_SCALE);
         float r = Math.max(1f, (baseRadius - Math.min(insetX, insetY) * 0.5f) * SHADOW_SCALE);
         c.drawRoundRect(shape, r, r, p);
         return bmp;
@@ -1420,6 +2188,157 @@ final class HomeView extends View {
         surfaceBounds.set(rect.left - pad, rect.top - pad + dy, rect.right + pad, rect.bottom + pad + dy);
         shadowPaint.setAlpha(Math.max(0, Math.min(255, Math.round(255f * alpha))));
         canvas.drawBitmap(bmp, null, surfaceBounds, shadowPaint);
+    }
+
+    private Bitmap ensurePrebakedRestingCard(Tile tile, float baseWidth, float baseHeight, float baseRadius, float surfStrength) {
+        if (tile == null || tile.isFolder()) return null;
+        int bw = Math.max(60, Math.round(baseWidth));
+        int bh = Math.max(40, Math.round(baseHeight));
+        if (bw > 640 || bh > 420) return null;
+        int br = Math.max(0, Math.round(Math.min(baseRadius, Math.min(bw, bh) * 0.5f)));
+        int surfPct = Math.max(0, Math.min(100, Math.round(surfStrength * 100f)));
+        RoundedCardKey key = new RoundedCardKey(tile, bw, bh, br, surfPct);
+        Bitmap cached = roundedCardCache.get(key);
+        if (cached != null && !cached.isRecycled()) return cached;
+        try {
+            Bitmap bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+            RectF r = new RectF(0f, 0f, bw, bh);
+            RectF ib = new RectF();
+            Path ip = new Path();
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+            float contentScale = Math.min(1f, Math.min(bw / 320f, bh / 180f));
+            boolean hasArt = tile.artwork != null && !tile.artwork.isRecycled();
+            boolean isOpaqueInputTile = tile.tint == 0 && !hasArt && tile.kind == 1;
+            boolean skipOpaqueBase = isOpaqueInputTile || (tile.tint == 0 && hasArt && tile.banner && !tile.artwork.hasAlpha());
+            if (!skipOpaqueBase) {
+                p.setColor(tile.tint != 0 ? tile.tint : tile.banner ? Color.BLACK : DesignTokens.TILE_FALLBACK_BG);
+                c.drawRoundRect(r, br, br, p);
+            }
+            if (hasArt) {
+                if (tile.banner) {
+                    if (tile.shader == null) {
+                        tile.shader = new BitmapShader(tile.artwork, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                    }
+                    float fit = Math.max(bw / (float) tile.artwork.getWidth(), bh / (float) tile.artwork.getHeight());
+                    Matrix m = new Matrix();
+                    m.setScale(fit, fit);
+                    m.postTranslate((bw - tile.artwork.getWidth() * fit) * 0.5f, (bh - tile.artwork.getHeight() * fit) * 0.5f);
+                    tile.shader.setLocalMatrix(m);
+                    p.setShader(tile.shader);
+                    p.setAlpha(255);
+                    c.drawRoundRect(r, br, br, p);
+                    p.setShader(null);
+                } else {
+                    float size = 116f * contentScale;
+                    ib.set(r.centerX() - size * 0.5f, r.centerY() - size * 0.5f,
+                            r.centerX() + size * 0.5f, r.centerY() + size * 0.5f);
+                    p.setAlpha(255);
+                    c.drawBitmap(tile.artwork, null, ib, p);
+                }
+            } else if (tile.tint != 0) {
+                if (tile.kind == 1) {
+                    InputIconDrawable.drawGlyph(c, tile.inputIcon, r.centerX(), r.centerY() - 20f * contentScale,
+                            68f * contentScale, DesignTokens.TILE_COVER_GLYPH, p, ib, ip);
+                } else {
+                    icon(c, tile.glyph, r.centerX(), r.centerY() - 20f * contentScale, 60f * contentScale, DesignTokens.TILE_COVER_GLYPH);
+                }
+                float coverMax = Math.max(100f, bw - 85f);
+                if (tile.coverLabel == null || Math.abs(tile.coverLabelWidth - coverMax) > 1f) {
+                    tile.coverLabelWidth = coverMax;
+                    tile.coverLabel = clippedLabel(tile.label, coverMax, DesignTokens.TEXT_BODY);
+                }
+                c.save();
+                c.translate(r.centerX(), r.centerY() + 48f * contentScale);
+                c.scale(contentScale, contentScale);
+                p.setColor(Color.WHITE);
+                p.setTypeface(bold);
+                p.setTextSize(DesignTokens.TEXT_BODY);
+                p.setTextAlign(Paint.Align.CENTER);
+                c.drawText(tile.coverLabel, 0f, 0f, p);
+                c.restore();
+            } else if (tile.kind == 1) {
+                InputIconDrawable.drawInputTile(c, r, br, contentScale, tile.inputIcon, tile.label, 1f, 0f, 0f, p, ib, ip, bold);
+            } else {
+                icon(c, "\ue859", r.centerX(), r.centerY(), 112f * contentScale, Color.WHITE);
+            }
+            if (surfStrength > 0f) {
+                Matrix sm = new Matrix();
+                sm.setScale(bw, bh);
+                surfaceGradient.setLocalMatrix(sm);
+                p.setStyle(Paint.Style.FILL);
+                p.setShader(surfaceGradient);
+                p.setAlpha(Math.round(255f * surfStrength));
+                c.drawRoundRect(r, br, br, p);
+                float stroke = 1.1f;
+                float inset = stroke * 0.55f;
+                RectF rim = new RectF(inset, inset, bw - inset, bh - inset);
+                rimGradient.setLocalMatrix(sm);
+                p.setShader(rimGradient);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(stroke);
+                p.setAlpha(Math.round(255f * surfStrength * 0.28f));
+                c.drawRoundRect(rim, Math.max(0f, br - inset), Math.max(0f, br - inset), p);
+            }
+            roundedCardCache.put(key, bmp);
+            return bmp;
+        } catch (OutOfMemoryError ignored) {
+            clearBannerCache();
+            return null;
+        }
+    }
+
+    private Bitmap ensureFocusedOverlay(float baseWidth, float baseHeight, float baseRadius, boolean sheenEnabled) {
+        int bw = Math.max(60, Math.round(baseWidth));
+        int bh = Math.max(40, Math.round(baseHeight));
+        if (bw > 640 || bh > 420) return null;
+        int br = Math.max(0, Math.round(Math.min(baseRadius, Math.min(bw, bh) * 0.5f)));
+        long key = (((long) bw) << 33) | (((long) bh) << 17) | (((long) br) << 1) | (sheenEnabled ? 1L : 0L);
+        Bitmap cached = focusedOverlayCache.get(key);
+        if (cached != null && !cached.isRecycled()) return cached;
+        try {
+            Bitmap bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+            RectF r = new RectF(0f, 0f, bw, bh);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
+            Matrix sm = new Matrix();
+            sm.setScale(bw, bh);
+            if (sheenEnabled) {
+                sheenGradient.setLocalMatrix(sm);
+                p.setStyle(Paint.Style.FILL);
+                p.setShader(sheenGradient);
+                p.setAlpha(255);
+                c.drawRoundRect(r, br, br, p);
+            }
+            float stroke = 2.25f;
+            float inset = stroke * 0.55f;
+            RectF rim = new RectF(inset, inset, bw - inset, bh - inset);
+            rimGradient.setLocalMatrix(sm);
+            p.setShader(rimGradient);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(stroke);
+            p.setAlpha(Math.round(255f * 0.72f));
+            c.drawRoundRect(rim, Math.max(0f, br - inset), Math.max(0f, br - inset), p);
+            focusedOverlayCache.put(key, bmp);
+            return bmp;
+        } catch (OutOfMemoryError ignored) {
+            for (Bitmap b : focusedOverlayCache.values()) {
+                if (b != null && !b.isRecycled()) b.recycle();
+            }
+            focusedOverlayCache.clear();
+            return null;
+        }
+    }
+
+    void clearBannerCache() {
+        for (Bitmap b : roundedCardCache.values()) {
+            if (b != null && !b.isRecycled()) b.recycle();
+        }
+        roundedCardCache.clear();
+        for (Bitmap b : focusedOverlayCache.values()) {
+            if (b != null && !b.isRecycled()) b.recycle();
+        }
+        focusedOverlayCache.clear();
     }
 
     private void recycleShadows() {
@@ -1465,37 +2384,98 @@ final class HomeView extends View {
             case OPEN_MAGIC_DESKTOP:
                 host.navigator.personalization("cards");
                 break;
-            case OPEN_ALL_APPS:
+            case OPEN_APP_MANAGER:
                 host.drawer.show();
                 break;
             case OPEN_WIFI:
-                host.controlCenter.show();
+                if (host.controlCenterEnabled()) host.openControlCenter();
+                else host.network.show();
                 break;
             default:
                 break;
         }
     }
+    ControlCenterModel.FocusSnapshot captureFocusSnapshot() {
+        int tileSel = (row >= 0 && row < rows.size()) ? rows.get(row).selected : 0;
+        return new ControlCenterModel.FocusSnapshot(row, tileSel, headerMenu.selected(), headerMenu.isExpanded());
+    }
+    void restoreFocusSnapshot(ControlCenterModel.FocusSnapshot snap) {
+        if (snap == null) return;
+        if (snap.row == -1) {
+            row = -1;
+            headerMenu.restore(snap.headerSlot, snap.headerExpanded);
+        } else if (snap.row == -2 && host.playback != null && host.playback.item != null) {
+            row = -2;
+            headerMenu.onLeaveTopRow();
+        } else if (!rows.isEmpty()) {
+            row = Math.max(0, Math.min(snap.row, rows.size() - 1));
+            Row r = rows.get(row);
+            if (!r.tiles.isEmpty()) r.selected = Math.max(0, Math.min(snap.tileSelected, r.tiles.size() - 1));
+            headerMenu.onLeaveTopRow();
+        }
+        ensureVisible();
+        animateFocus();
+        describeFocus();
+        invalidate();
+    }
+    boolean focusRowByOrderKey(String orderKey) {
+        if (orderKey == null) return false;
+        for (int i = 0; i < rows.size(); i++) {
+            if (orderKey.equals(rows.get(i).orderKey) && !rows.get(i).tiles.isEmpty()) {
+                headerMenu.onLeaveTopRow();
+                row = i;
+                ensureVisible();
+                animateFocus();
+                describeFocus();
+                invalidate();
+                return true;
+            }
+        }
+        return false;
+    }
     @Override public boolean onKeyDown(int code, KeyEvent event) {
         if(host.recents.visible)return host.recents.key(code,event);
+        if (launchTransition.expireDispatchWatchdogIfDue(android.os.SystemClock.uptimeMillis())) {
+            cancelLaunchDispatchWatchdog();
+            pendingLaunchAction = null;
+            invalidate();
+        }
+        if (launchTransition.isActive()) {
+            if (code == KeyEvent.KEYCODE_BACK && event.getRepeatCount() == 0 && !launchTransition.isDispatched()) {
+                cancelLaunchTransition();
+            }
+            return true;
+        }
         boolean navigation = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT
                 || code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN
                 || isConfirmKey(code)
                 || code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU;
         if (!navigation) return super.onKeyDown(code, event);
         if (idleMode) {
-            wakingKey = true;
+            keyWake.onWakeFromIdle(code);
             setIdle(false);
+            return true;
+        }
+        if (keyWake.shouldIgnoreKeyDown(code, event.getRepeatCount())) {
             return true;
         }
         host.armIdle();
         if(mover.active())return mover.keyDown(code);
         if(edgeOpen){
-            if(code==KeyEvent.KEYCODE_DPAD_RIGHT||code==KeyEvent.KEYCODE_BACK)edge(false);
+            int prevEdge = edgeSelected;
+            boolean closedByRight = false;
+            if(code==KeyEvent.KEYCODE_DPAD_RIGHT||code==KeyEvent.KEYCODE_BACK){
+                closedByRight = code == KeyEvent.KEYCODE_DPAD_RIGHT;
+                edge(false);
+            }
             else if(code==KeyEvent.KEYCODE_DPAD_UP)edgeSelected=Math.max(0,edgeSelected-1);
             else if(code==KeyEvent.KEYCODE_DPAD_DOWN)edgeSelected=Math.min(edgeItems.length-1,edgeSelected+1);
             else if(code==KeyEvent.KEYCODE_MENU){
                 edge(false);
                 host.settings();
+            }
+            if (closedByRight || edgeSelected != prevEdge) {
+                KeySoundPolicy.playNavigation(this, appearanceCache.keySoundEnabled, code);
             }
             if(edgeOpen)setContentDescription("分类操作栏，"+edgeItems[edgeSelected]);
             else describeFocus();
@@ -1504,22 +2484,34 @@ final class HomeView extends View {
         }
         if (isConfirmKey(code)) {
             if (event.getRepeatCount() == 0) {
-                longPressed = false;
+                keyWake.longPressed = false;
                 event.startTracking();
                 pressSelected(true);
             }
-            else if ((event.isLongPress() || event.getRepeatCount() >= 3) && !longPressed && row >= 0) {
-                longPressed = true;
+            else if ((event.isLongPress() || event.getRepeatCount() >= 3) && !keyWake.longPressed && row >= 0) {
+                keyWake.longPressed = true;
                 pressSelected(false);
                 host.tileOptions();
             }
             return true;
         }
         if (code == KeyEvent.KEYCODE_MENU) {
+            if (!host.controlCenterEnabled()) {
+                if (event.getRepeatCount() == 0) {
+                    headerMenu.onLeaveTopRow();
+                    animateFocus();
+                    host.settings();
+                }
+                return true;
+            }
             if (event.getRepeatCount() == 0) {
-                headerMenu.onLeaveTopRow();
-                animateFocus();
-                host.settings();
+                keyWake.menuLongPressed = false;
+                keyWake.menuDownTracking = true;
+                event.startTracking();
+            } else if ((event.isLongPress() || event.getRepeatCount() >= 3) && !keyWake.menuLongPressed) {
+                keyWake.menuLongPressed = true;
+                keyWake.menuDownTracking = false;
+                host.openControlCenter();
             }
             return true;
         }
@@ -1539,14 +2531,23 @@ final class HomeView extends View {
             return true;
         }
         if (row == -1) {
+            if (code == KeyEvent.KEYCODE_DPAD_UP
+                    && ControlCenterModel.shouldOpenFromTopBarUp(host.controlCenterEnabled(), row, event.getRepeatCount())) {
+                KeySoundPolicy.playNavigation(this, appearanceCache.keySoundEnabled, code);
+                host.openControlCenter();
+                return true;
+            }
+            boolean moved = false;
             if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
                 headerMenu.onLeaveTopRow();
                 if (!rows.isEmpty() || host.playback.item != null) {
                     row = host.playback.item == null ? 0 : -2;
+                    moved = true;
                 }
             }
-            else if (code == KeyEvent.KEYCODE_DPAD_LEFT) headerMenu.onLeft();
-            else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) headerMenu.onRight();
+            else if (code == KeyEvent.KEYCODE_DPAD_LEFT) moved = headerMenu.onLeft();
+            else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) moved = headerMenu.onRight();
+            if (moved) KeySoundPolicy.playNavigation(this, appearanceCache.keySoundEnabled, code);
             ensureVisible();
             animateFocus();
             describeFocus();
@@ -1556,6 +2557,7 @@ final class HomeView extends View {
         if (rows.isEmpty()) {
             if (code == KeyEvent.KEYCODE_DPAD_UP) {
                 row = -1;
+                KeySoundPolicy.playNavigation(this, appearanceCache.keySoundEnabled, code);
                 animateFocus();
                 describeFocus();
                 invalidate();
@@ -1563,8 +2565,10 @@ final class HomeView extends View {
             return true;
         }
         if (row == -2) {
+            int prevRow = row;
             if(code==KeyEvent.KEYCODE_DPAD_UP)row=-1;
             else if(code==KeyEvent.KEYCODE_DPAD_DOWN)row=0;
+            if (row != prevRow) KeySoundPolicy.playNavigation(this, appearanceCache.keySoundEnabled, code);
             describeFocus();
             ensureVisible();
             animateFocus();
@@ -1572,54 +2576,121 @@ final class HomeView extends View {
             return true;
         }
         Row r = rows.get(row);
+        int prevRow = row;
+        int prevSelected = r.selected;
         if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
             if(r.selected==0&&event.getRepeatCount()==0){
                 edgeSelected=0;
                 edge(true);
+                KeySoundPolicy.playNavigation(this, appearanceCache.keySoundEnabled, code);
                 setContentDescription("分类操作栏，"+edgeItems[0]);
                 return true;
             }
             r.selected=Math.max(0,r.selected-1);
+            if (r.selected != prevSelected && appearanceCache.parallaxEnabled) focusParallax.impulse(-1, 0);
         }
-        else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) r.selected = Math.max(0,Math.min(r.tiles.size() - 1, r.selected + 1));
-        else if (code == KeyEvent.KEYCODE_DPAD_UP) row=row==0&&host.playback.item!=null?-2:row-1;
-        else if (code == KeyEvent.KEYCODE_DPAD_DOWN) row = Math.min(rows.size() - 1, row + 1);
+        else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            r.selected = Math.max(0,Math.min(r.tiles.size() - 1, r.selected + 1));
+            if (r.selected != prevSelected && appearanceCache.parallaxEnabled) focusParallax.impulse(1, 0);
+        }
+        else if (code == KeyEvent.KEYCODE_DPAD_UP) {
+            row=row==0&&host.playback.item!=null?-2:row-1;
+            if (row >= 0 && row != prevRow && appearanceCache.parallaxEnabled) focusParallax.impulse(0, -1);
+        }
+        else if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
+            row = Math.min(rows.size() - 1, row + 1);
+            if (row != prevRow && appearanceCache.parallaxEnabled) focusParallax.impulse(0, 1);
+        }
+        if (row != prevRow || (row >= 0 && r.selected != prevSelected)) {
+            KeySoundPolicy.playNavigation(this, appearanceCache.keySoundEnabled, code);
+        }
         ensureVisible();
         animateFocus();
         describeFocus();
         if (row >= 0 && row < rows.size() && !rows.get(row).tiles.isEmpty()) {
             String label = rows.get(row).tiles.get(rows.get(row).selected).label;
             setContentDescription(rows.get(row).title + "，" + label);
-            announceForAccessibility(label);
+            if (accessibilityManager != null && accessibilityManager.isTouchExplorationEnabled()) {
+                announceForAccessibility(label);
+            }
         }
         invalidate();
         return true;
     }
 
+    @Override public boolean onKeyLongPress(int code, KeyEvent event) {
+        if (keyWake.shouldIgnoreKeyLongPress(code)) {
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_MENU && host.controlCenterEnabled() && !keyWake.menuLongPressed) {
+            keyWake.menuLongPressed = true;
+            keyWake.menuDownTracking = false;
+            host.openControlCenter();
+            return true;
+        }
+        return super.onKeyLongPress(code, event);
+    }
+
     @Override public boolean onKeyUp(int code, KeyEvent event) {
         if(host.recents.visible)return host.recents.key(code,event);
+        if (launchTransition.expireDispatchWatchdogIfDue(android.os.SystemClock.uptimeMillis())) {
+            cancelLaunchDispatchWatchdog();
+            pendingLaunchAction = null;
+            invalidate();
+        }
+        if (launchTransition.isActive()) return true;
         if(mover.swallowKeyUp())return true;
-        if (wakingKey) {
-            wakingKey = false;
+        if (keyWake.consumeWakingKeyUp(code)) {
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_MENU) {
+            if (keyWake.menuLongPressed) {
+                keyWake.menuLongPressed = false;
+                keyWake.menuDownTracking = false;
+                return true;
+            }
+            if (keyWake.menuDownTracking) {
+                keyWake.menuDownTracking = false;
+                headerMenu.onLeaveTopRow();
+                animateFocus();
+                host.settings();
+                return true;
+            }
             return true;
         }
         if(edgeOpen&&isConfirmKey(code)){
+            KeySoundPolicy.playClick(this, appearanceCache.keySoundEnabled);
             edgeAction();
             return true;
         }
         if (isConfirmKey(code)) {
             pressSelected(false);
-            if (longPressed) {
-                longPressed = false;
+            if (keyWake.longPressed) {
+                keyWake.longPressed = false;
                 return true;
             }
-            if (row == -2) host.playback.controls();
+            if (row == -2) {
+                KeySoundPolicy.playClick(this, appearanceCache.keySoundEnabled);
+                host.playback.controls();
+            }
             else if (row == -1) {
+                KeySoundPolicy.playClick(this, appearanceCache.keySoundEnabled);
                 executeHeaderAction(headerMenu.onConfirm());
             }
             else if (!rows.isEmpty()) {
                 Row r = rows.get(row);
-                if (!r.tiles.isEmpty()) host.launch(r.tiles.get(r.selected));
+                if (!r.tiles.isEmpty()) {
+                    KeySoundPolicy.playClick(this, appearanceCache.keySoundEnabled);
+                    host.launch(r.tiles.get(r.selected));
+                } else {
+                    KeySoundPolicy.playClick(this, appearanceCache.keySoundEnabled);
+                    if (r.orderKey != null && r.orderKey.startsWith(ShelfGroupModel.ORDER_PREFIX + ShelfGroupModel.CUSTOM_PREFIX)) {
+                        String gid = r.orderKey.substring(ShelfGroupModel.ORDER_PREFIX.length());
+                        host.navigator.configureGroupMembers(gid, 0);
+                    } else {
+                        host.navigator.shelfGroups();
+                    }
+                }
             }
             return true;
         }
@@ -1644,19 +2715,19 @@ final class HomeView extends View {
         float x = (event.getX() - (getWidth() - 1920 * scale) / 2) / scale;
         float y = (event.getY() - offsetY) / scale;
         if(edgeOpen){
-            if(x>=88&&x<=420&&y>=465&&y<465+edgeItems.length*78){
-                edgeSelected=Math.min(edgeItems.length-1,(int)((y-465)/78));
+            if(x>=88&&x<=420&&y>=425&&y<425+edgeItems.length*78){
+                edgeSelected=Math.min(edgeItems.length-1,(int)((y-425)/78));
                 edgeAction();
             }
             else edge(false);
             return true;
         }
-        if (y < 205 && Math.abs(x-(clockScene.left(host.appearance())-70)) < 65) {
+        if (y < 205 && Math.abs(x-(clockScene.left(appearanceCache.snapshot())-70)) < 65) {
             row=-1;
             executeHeaderAction(headerMenu.activateSlot(HomeHeaderMenu.SLOT_WIFI));
             return true;
         }
-        if(y<175&&x<clockScene.left(host.appearance())-112){
+        if(y<175&&x<clockScene.left(appearanceCache.snapshot())-112){
             float local=HEADER_ANCHOR_X+(x-HEADER_ANCHOR_X)/headerFit();
             if(!headerMenu.isExpanded()){
                 if(local>=HEADER_ANCHOR_X-16f&&local<=headerCollapsedRight+18f){

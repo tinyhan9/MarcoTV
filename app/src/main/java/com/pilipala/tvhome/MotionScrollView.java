@@ -15,19 +15,27 @@ import android.widget.ScrollView;
 /** D-pad focus scrolls retarget from the current position instead of restarting. */
 final class MotionScrollView extends ScrollView {
     private final UiMotion motion;
+    private final boolean fadeEdges;
     private final Paint edgePaint=new Paint();
     private int fadeHeight;
     private int fadeColor = 0xFF171B23;
     private LinearGradient topFade,bottomFade;
-    private final boolean drawEdgeFades;
+    private Runnable scrollListener;
     MotionScrollView(Context context){
         this(context,28,true);
     }
-    MotionScrollView(Context context,float frequency,boolean drawEdgeFades){
+    MotionScrollView(Context context,float frequency,boolean fadeEdges){
         super(context);
-        this.drawEdgeFades=drawEdgeFades;
+        this.fadeEdges=fadeEdges;
         setSmoothScrollingEnabled(false);
         motion=new UiMotion(this,0,frequency,v->scrollTo(0,Math.round(v)));
+    }
+    void setScrollListener(Runnable listener){
+        scrollListener=listener;
+    }
+    @Override protected void onScrollChanged(int l,int t,int oldl,int oldt){
+        super.onScrollChanged(l,t,oldl,oldt);
+        if(scrollListener!=null&&t!=oldt)scrollListener.run();
     }
     void setFadeColor(int color){
         if(fadeColor!=color){
@@ -41,11 +49,7 @@ final class MotionScrollView extends ScrollView {
         scrollTo(0,0);
     }
     private void follow(int before,int target){
-        if(before==target){
-            // A reversal can select a still-visible row while the old target is in flight.
-            if(Math.abs(motion.spring.target-before)>1)motion.snap(before);
-            return;
-        }
+        if(before==target)return;
         scrollTo(0,before);
         if(Math.abs(motion.spring.value-before)>1)motion.snap(before);
         motion.to(target);
@@ -70,7 +74,7 @@ final class MotionScrollView extends ScrollView {
     }
     @Override protected void dispatchDraw(Canvas canvas){
         super.dispatchDraw(canvas);
-        if(!drawEdgeFades)return;
+        if(!fadeEdges)return;
         int h=getHeight(),y=getScrollY();
         float fade=18*getResources().getDisplayMetrics().density;
         if(fadeHeight!=h){

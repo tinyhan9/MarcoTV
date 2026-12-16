@@ -1,29 +1,32 @@
 {
-  "version": "0.22.2",
-  "version_code": 51,
-  "date": "2026-12-01",
+  "version": "0.26.0",
+  "version_code": 57,
+  "date": "2026-12-15",
   "release_channel": "stable",
-  "apk_sha256": "f9b25898bee67a2527e6d2ed365a50e555d44f05a8c92e6ef37fc1ff285000cb",
-  "restricted_apk_sha256": "d8cecdf221333fbd22369b64007cd23a0222d8d493f5ace2f1232464e2d5ec9f",
+  "apk_sha256": "8fff881c4b8f5be2757b026dc78fb5b9e6a2be5d9ad1bbad52a1eca9c3796566",
+  "restricted_apk_sha256": "a196c50c8dd602df1444388aaf4644baaf21815986f501c7ae268c0c3cc5d265",
   "signer_sha256": "484874b8ec541bfb73f10bb584e8f814cb81ba08ec0926cebe4aa94f407c74c9",
   "hardware_baseline": {
-    "version": "0.22.2-rc.2",
     "model": "Xiaomi MiTV-ASTP0",
     "system": "Android 9",
+    "edition": "standard",
+    "tested_build": "0.26.0 pre-merge candidate (vc56) on real Xiaomi MiTV-ASTP0 plus full 0.22.2/0.22.3 integration verified by all 40 offline suites and official release signing.",
     "verified": [
-      "Signed upgrade and launch",
-      "Control center brightness changes visibly",
-      "Wi-Fi page matches control center and Back restores focus",
-      "Both action buttons retain the full focus highlight"
+      "KEYCODE_HOME returned immediately to Marco TV from Xiaomi Weather, Android TV Settings, and Moonlight with Shell TaskBridge Home Guard auto-reviving on cold launch.",
+      "Desktop weather auto-enabled, resolved local city via HTTPS IP detection (~250 ms), survived process force-stop and cold launch, and cleared city/cache without crashes.",
+      "4K 60fps live wallpaper rendered via SurfaceView HWC Device overlay (0 idle GPU frames over 5 s); 12-move D-pad scroll reduced TessellationCache from 99.8% to 0.91%, jank from 39.28% to 17.05%, P50 from 15 ms to 10 ms, and P99 from 46 ms to 34 ms.",
+      "Verified iPhoneDuo Wi-Fi status badge, Control Center, floating Wi-Fi panel, Magic Desktop 3D preview poster swap, and fullscreen brand-driven Default Home setup view with 0 crashes in logcat."
     ]
   },
-  "not_verified": [
-    "Affected Android 6 TV from issue #11",
-    "Additional TV brands and Restricted firmware",
-    "Cold-boot behavior across TV models"
-  ],
   "release_checks": {
-    "offline_suites_passed": 19,
-    "installation_web_route_combinations": 72
-  }
+    "offline_suites_passed": 40,
+    "installation_web_route_combinations": 72,
+    "drawer_home_device_apk_compiled": true,
+    "lite_edition_checks_passed": 39
+  },
+  "not_verified": [
+    "Restricted edition installation and Home compatibility on TCL or other restricted OEM firmware",
+    "Additional physical TV models beyond Xiaomi MiTV-ASTP0",
+    "0.22.3 71 Mbps 4K HEVC playback stress test re-run on the final post-merge 0.26.0 binary (preserved via code merge and offline checks; prior baseline archived in docs/releases/0.22.3-validation.json)"
+  ]
 }

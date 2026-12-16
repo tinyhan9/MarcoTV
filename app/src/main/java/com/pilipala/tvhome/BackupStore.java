@@ -25,7 +25,11 @@ final class BackupStore {
                 .put("created",System.currentTimeMillis()).put("images",images).put("customWallpaper",images&&hasLocalWallpaper(c));
         for(String group:GROUPS){
             JSONObject values=new JSONObject();
-            for(Map.Entry<String,?> entry:c.getSharedPreferences(group,0).getAll().entrySet())if(allowed(group,entry.getKey())){
+            SharedPreferences groupPrefs=c.getSharedPreferences(group,0);
+            for(Map.Entry<String,?> entry:groupPrefs.getAll().entrySet())if(allowed(group,entry.getKey())){
+                if("home".equals(group)&&PerformanceTier.PREF_OVERRIDE.equals(entry.getKey())
+                        &&Integer.valueOf(PerformanceTier.OVERRIDE_AUTO).equals(entry.getValue()))continue;
+                if("home".equals(group)&&AutoLaunchPolicy.shouldExcludeFromBackup(groupPrefs,entry.getKey()))continue;
                 Object value=entry.getValue();
                 String type=value instanceof Boolean?"b":value instanceof Integer?"i":value instanceof Long?"l":value instanceof Set?"set":"s";
                 if(!images&&entry.getKey().startsWith("cover:")&&"image".equals(value))value="original";
@@ -193,7 +197,11 @@ final class BackupStore {
                     if(key.equals("tv_sort")&&!Arrays.asList(AppOrder.MODES).contains(value))throw new IOException("sort");
                     if(key.startsWith("cover:")&&!Arrays.asList("original","image","blue","green","amber","purple")
                             .contains(value))throw new IOException("cover");
+                    if(key.startsWith("icon:")&&!InputSourcePolicy.isValidIconKey((String)value))throw new IOException("icon");
                     if(key.startsWith("size:")&&!SettingsCatalog.validCardSize((String)value))throw new IOException("size");
+                    if(key.startsWith("folder:")&&!SettingsCatalog.validFolderMembers((String)value))throw new IOException("folder");
+                    if(ShelfGroupModel.isCustomGroupId(key)&&!ShelfGroupModel.validMembers((String)value))throw new IOException("group");
+                    if(ShelfGroupModel.PREF_ORDER.equals(key)&&!ShelfGroupModel.validOrder((String)value))throw new IOException("shelf_order");
                     if(key.startsWith("manual:")){
                         ComponentName component=ComponentName.unflattenFromString((String)value);
                         if(component==null||!component.getPackageName().equals(key.substring(7)))throw new IOException("component");
@@ -202,10 +210,21 @@ final class BackupStore {
                 }
                 if(type.equals("set")){
                     if(!(value instanceof JSONArray)||((JSONArray)value).length()>2000)throw new IOException("set");
+                    boolean isFoldersSet="cards".equals(group)&&FolderModel.PREF_FOLDERS.equals(key);
+                    boolean isCustomGroupsSet="cards".equals(group)&&ShelfGroupModel.PREF_CUSTOM_IDS.equals(key);
+                    boolean isHiddenShelvesSet="cards".equals(group)&&ShelfGroupModel.PREF_HIDDEN.equals(key);
                     for(int i=0;i<((JSONArray)value).length();i++){
                         Object id=((JSONArray)value).get(i);
                         if(!(id instanceof String)||((String)id).length()>500)throw new IOException("id");
-                        if(!((String)id).contains("/"))packages.add((String)id);
+                        if(isFoldersSet){
+                            if(!SettingsCatalog.validFolderId((String)id))throw new IOException("folder");
+                        }else if(isCustomGroupsSet){
+                            if(!ShelfGroupModel.isCustomGroupId((String)id))throw new IOException("group");
+                        }else if(isHiddenShelvesSet){
+                            if(!ShelfGroupModel.isBuiltinGroupId((String)id))throw new IOException("shelf_hidden");
+                        }else if(!((String)id).contains("/")&&!SettingsCatalog.validFolderId((String)id)){
+                            packages.add((String)id);
+                        }
                     }
                 }
             }
@@ -320,7 +339,60 @@ final class BackupStore {
             if(!edit.commit())throw new IOException("preference write");
         }
         CardStore.pruneOrphanCovers(c);
+        sanitizeRestoredAutoLaunch(c);
+        FolderModel.migrateAndSanitize(c.getSharedPreferences("cards",Context.MODE_PRIVATE));
+        FolderModel.clearMissingCounts(c.getSharedPreferences(FolderModel.MISSING_STATE_PREFS,Context.MODE_PRIVATE));
         MenuMigration.apply(c);
         ArtworkCache.clear();
+    }
+    private static void sanitizeRestoredAutoLaunch(Context c){
+        SharedPreferences home=c.getSharedPreferences("home",Context.MODE_PRIVATE);
+        final android.content.pm.PackageManager pm=c.getPackageManager();
+        AutoLaunchPolicy.sanitizeRestoredTarget(home,new AutoLaunchPolicy.TargetChecker(){
+            @Override public boolean appExists(String targetId){
+                if(targetId==null||targetId.isEmpty()||pm==null)return false;
+                if(targetId.contains("/")){
+                    ComponentName comp=ComponentName.unflattenFromString(targetId);
+                    if(comp==null)return false;
+                    try{
+                        android.content.pm.ActivityInfo ai=pm.getActivityInfo(comp,0);
+                        return ai!=null&&ai.enabled&&(ai.applicationInfo==null||ai.applicationInfo.enabled);
+                    }catch(Exception ignored){
+                        return false;
+                    }
+                }
+                try{
+                    android.content.pm.ApplicationInfo ai=pm.getApplicationInfo(targetId,0);
+                    return ai!=null&&ai.enabled;
+                }catch(Exception ignored){
+                    return false;
+                }
+            }
+            @Override public boolean inputExists(String targetId){
+                if(targetId==null||targetId.isEmpty())return false;
+                String[] fallback=InputSourcePolicy.parseFallbackComponent(targetId);
+                if(fallback!=null){
+                    if(pm==null)return false;
+                    try{
+                        Intent probe=new Intent(Intent.ACTION_MAIN)
+                                .setComponent(new ComponentName(fallback[0],fallback[1]));
+                        android.content.pm.ResolveInfo ri=pm.resolveActivity(probe,0);
+                        return ri!=null&&ri.activityInfo!=null&&ri.activityInfo.exported&&ri.activityInfo.enabled;
+                    }catch(Exception ignored){
+                        return false;
+                    }
+                }
+                try{
+                    android.media.tv.TvInputManager tim=(android.media.tv.TvInputManager)c.getSystemService(Context.TV_INPUT_SERVICE);
+                    if(tim==null)return false;
+                    for(android.media.tv.TvInputInfo info:tim.getTvInputList()){
+                        if(info!=null&&info.isPassthroughInput()&&!info.isHidden(c)&&targetId.equals(info.getId())){
+                            return true;
+                        }
+                    }
+                }catch(Exception ignored){}
+                return false;
+            }
+        });
     }
 }

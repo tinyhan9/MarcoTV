@@ -964,6 +964,71 @@ public final class TaskBridgeCompatChecks {
                 && aboutCopy.contains("PILIPALA来信")
                 && aboutCopy.contains("https://marcotv.wlj9919.top/tv/#group"));
 
+        // Shell Home Guard (ITaskStackListener + hardware KEY_HOME/KEY_HOMEPAGE) unit checks
+        String homeScanRaw =
+                "add device 1: /dev/input/event5\n"
+                + "  name:     \"小米蓝牙语音遥控器\"\n"
+                + "  events:\n"
+                + "    KEY (0001): 0066  0072  0073  00ac*\n"
+                + "add device 2: /dev/input/event2\n"
+                + "  name:     \"cec_input\"\n"
+                + "  events:\n"
+                + "    KEY (0001): 0074\n"
+                + "add device 3: /dev/input/event0\n"
+                + "  name:     \"aml_keypad\"\n"
+                + "  events:\n"
+                + "    KEY (0001): KEY_HOME  KEY_BACK\n";
+        TaskBridgeServer.VolumeScanResult homeScan = TaskBridgeServer.parseHomeKeyScanOutput(homeScanRaw);
+        check("home_guard_getevent_selects_only_home_capable_devices",
+                !homeScan.directoryFailed
+                && homeScan.capablePaths.equals(new java.util.LinkedHashSet<>(Arrays.asList("/dev/input/event5", "/dev/input/event0")))
+                && !homeScan.capablePaths.contains("/dev/input/event2"));
+
+        check("home_guard_matches_oem_home_and_xiaomi_litehome_never_marco",
+                TaskBridgeServer.isGuardedOemHomePackage("com.mitv.tvhome", "com.mitv.tvhome")
+                && TaskBridgeServer.isGuardedOemHomePackage("com.xiaomi.eetv.litehome", "com.mitv.tvhome")
+                && !TaskBridgeServer.isGuardedOemHomePackage("com.pilipala.tvhome", "com.mitv.tvhome")
+                && !TaskBridgeServer.isGuardedOemHomePackage("com.xiaomi.mitv.settings", "com.mitv.tvhome")
+                && !TaskBridgeServer.isGuardedOemHomePackage("com.xiaomi.eetv.litehome", "com.hisense.home"));
+
+        org.json.JSONObject hgActive = TaskBridgeServer.buildHomeGuardStatusJson(true, true, true, 2, false, 3L, "com.mitv.tvhome");
+        org.json.JSONObject hgDisabled = TaskBridgeServer.buildHomeGuardStatusJson(false, true, true, 2, false, 3L, "com.mitv.tvhome");
+        org.json.JSONObject hgNoTarget = TaskBridgeServer.buildHomeGuardStatusJson(true, true, true, 2, false, 0L, "");
+        org.json.JSONObject hgPoll = TaskBridgeServer.buildHomeGuardStatusJson(true, true, false, 0, true, 1L, "com.tcl.home");
+        check("home_guard_status_json_reports_protocol_and_readiness",
+                hgActive.optInt("homeGuardProtocolVersion") == TaskBridgeServer.HOME_GUARD_PROTOCOL_VERSION
+                && hgActive.optBoolean("homeGuardActive")
+                && "task_stack_and_input".equals(hgActive.optString("homeGuardReason"))
+                && !hgDisabled.optBoolean("homeGuardActive")
+                && !hgNoTarget.optBoolean("homeGuardActive")
+                && hgPoll.optBoolean("homeGuardActive")
+                && "foreground_poll".equals(hgPoll.optString("homeGuardReason")));
+
+        check("home_guard_throttle_allows_key_and_cross_package_xiaomi_litehome_re_pull",
+                !TaskBridgeServer.shouldThrottleHomeGuardTrigger("bridge_key", "", 1000L, 995L, "com.mitv.tvhome")
+                && !TaskBridgeServer.shouldThrottleHomeGuardTrigger("task_stack", "com.mitv.tvhome", 1040L, -10000L, "")
+                && TaskBridgeServer.shouldThrottleHomeGuardTrigger("task_stack", "com.mitv.tvhome", 1100L, 1040L, "com.mitv.tvhome")
+                && !TaskBridgeServer.shouldThrottleHomeGuardTrigger("task_stack", "com.mitv.tvhome", 1170L, 1040L, "com.mitv.tvhome")
+                && TaskBridgeServer.shouldThrottleHomeGuardTrigger("task_stack", "com.xiaomi.eetv.litehome", 1070L, 1040L, "com.mitv.tvhome")
+                && !TaskBridgeServer.shouldThrottleHomeGuardTrigger("task_stack", "com.xiaomi.eetv.litehome", 1100L, 1040L, "com.mitv.tvhome"));
+
+        check("home_guard_preserve_recents_within_double_press_window",
+                !TaskBridgeServer.shouldPreserveRecentsOnGuardPull(5000L, -10000L)
+                && TaskBridgeServer.shouldPreserveRecentsOnGuardPull(5000L, 5000L)
+                && TaskBridgeServer.shouldPreserveRecentsOnGuardPull(6100L, 5000L)
+                && !TaskBridgeServer.shouldPreserveRecentsOnGuardPull(6250L, 5000L)
+                && !TaskBridgeServer.shouldPreserveRecentsOnGuardPull(4900L, 5000L));
+
+        java.util.Set<String> nodesA = new java.util.HashSet<>(Arrays.asList("event0", "event5"));
+        java.util.Set<String> nodesSame = new java.util.HashSet<>(Arrays.asList("event5", "event0"));
+        java.util.Set<String> nodesPlugged = new java.util.HashSet<>(Arrays.asList("event0", "event5", "event6"));
+        check("input_hotplug_rescan_skips_unchanged_and_triggers_on_change_or_dirty",
+                TaskBridgeServer.needsInputRescan(null, nodesA, false)
+                && TaskBridgeServer.needsInputRescan(nodesA, null, false)
+                && !TaskBridgeServer.needsInputRescan(nodesA, nodesSame, false)
+                && TaskBridgeServer.needsInputRescan(nodesA, nodesSame, true)
+                && TaskBridgeServer.needsInputRescan(nodesA, nodesPlugged, false));
+
         System.out.println("OK " + passed + " task bridge cross-version compatibility checks");
     }
 }

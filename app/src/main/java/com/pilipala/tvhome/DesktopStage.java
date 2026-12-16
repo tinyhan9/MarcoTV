@@ -20,8 +20,10 @@ final class DesktopStage extends FrameLayout {
     final View backdropView;
     final FrameLayout sceneContainer;
     final LiveWallpaperView liveWallpaper;
+    final WallpaperLayerView wallpaperLayer;
     final HomeView home;
-    private final MainActivity host;
+    final FolderOverlay folderOverlay;
+    final ControlCenter controlCenter;
 
     private final GradientDrawable borderDrawable = new GradientDrawable();
     private float cornerRadius;
@@ -32,11 +34,10 @@ final class DesktopStage extends FrameLayout {
     DesktopStage(MainActivity host, HomeView home) {
         super(host);
         this.home = home;
-        this.host = host;
         setFocusable(false);
         setClipChildren(false);
         setClipToPadding(false);
-        setBackgroundColor(0xFF0B121C);
+        setBackgroundColor(Color.TRANSPARENT);
         borderDrawable.setColor(Color.TRANSPARENT);
         borderDrawable.setStroke(Math.max(1, Math.round(1.4f * getResources().getDisplayMetrics().density)), 0x709BB9CB);
 
@@ -63,10 +64,19 @@ final class DesktopStage extends FrameLayout {
         sceneContainer.setClipToOutline(false);
 
         liveWallpaper = new LiveWallpaperView(host);
+        wallpaperLayer = new WallpaperLayerView(host);
         sceneContainer.addView(liveWallpaper, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        sceneContainer.addView(wallpaperLayer, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         sceneContainer.addView(home, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         addView(sceneContainer, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
+        folderOverlay = new FolderOverlay(host);
+        addView(folderOverlay, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        controlCenter = new ControlCenter(host);
+        addView(controlCenter, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        home.attachWallpaperLayer(wallpaperLayer);
         home.overviewRenderer.attachStage(this);
         liveWallpaper.setListeners(
                 ready -> home.setLiveVideoReady(ready),
@@ -76,12 +86,6 @@ final class DesktopStage extends FrameLayout {
                     }
                 })
         );
-    }
-
-    @Override protected void dispatchDraw(Canvas canvas){
-        super.dispatchDraw(canvas);
-        int dim=host.controlCenter.dimColor();
-        if(Color.alpha(dim)>0)canvas.drawColor(dim);
     }
 
     void invalidateBackdrop() {
@@ -97,6 +101,9 @@ final class DesktopStage extends FrameLayout {
         liveWallpaper.setOverviewActive(active);
 
         if (active) {
+            if (!wasActive) {
+                setBackgroundColor(0xFF0B121C);
+            }
             if (backdropView.getVisibility() != VISIBLE) {
                 backdropView.setVisibility(VISIBLE);
                 backdropView.invalidate();
@@ -130,6 +137,9 @@ final class DesktopStage extends FrameLayout {
                 hardwareLayerActive = true;
             }
         } else {
+            if (wasActive) {
+                setBackgroundColor(Color.TRANSPARENT);
+            }
             if (backdropView.getVisibility() != GONE) {
                 backdropView.setVisibility(GONE);
             }

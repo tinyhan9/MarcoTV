@@ -3,31 +3,31 @@
 package com.pilipala.tvhome;
 
 /**
- * Pure D-pad / touch state machine for the collapsible top-left MarcoTV header bar.
+ * Pure D-pad / touch state machine for the collapsible top-left Marco TV header bar.
  *
- * <p>Collapsed by default so only the MarcoTV brand pill and top-right Wi-Fi icon remain visible.
- * Activating MarcoTV expands four quick entries in order: 桌面设置, 全部应用, Marco互联, MagicDesktop.
+ * <p>Collapsed by default so only the Marco TV brand pill and top-right Wi-Fi icon remain visible.
+ * Activating Marco TV expands four quick entries in order: 桌面设置, Marco 互联, Magic Desktop, 应用管理.
  */
 final class HomeHeaderMenu {
     static final int SLOT_BRAND = 0;
     static final int SLOT_SETTINGS = 1;
-    static final int SLOT_ALL_APPS = 2;
-    static final int SLOT_CONNECT = 3;
-    static final int SLOT_MAGIC = 4;
-    static final int LEFT_SLOT_COUNT = SLOT_MAGIC + 1;
-    static final int SLOT_WIFI = LEFT_SLOT_COUNT;
+    static final int SLOT_CONNECT = 2;
+    static final int SLOT_MAGIC = 3;
+    static final int SLOT_APP_MANAGER = 4;
+    static final int SLOT_WIFI = 5;
+    static final int LEFT_SLOT_COUNT = 5;
 
-    static final String BRAND_LABEL = "MarcoTV";
-    static final String[] EXPANDED_LABELS = {"桌面设置", "全部应用", "Marco互联", "MagicDesktop"};
+    static final String BRAND_LABEL = "Marco TV";
+    static final String[] EXPANDED_LABELS = {"桌面设置", "Marco 互联", "Magic Desktop", "应用管理"};
 
     enum Action {
         NONE,
         EXPANDED,
         COLLAPSED,
         OPEN_SETTINGS,
-        OPEN_ALL_APPS,
         OPEN_CONNECT,
         OPEN_MAGIC_DESKTOP,
+        OPEN_APP_MANAGER,
         OPEN_WIFI
     }
 
@@ -64,6 +64,17 @@ final class HomeHeaderMenu {
         }
     }
 
+    void restore(int slot, boolean wantExpanded) {
+        if (slot < SLOT_BRAND || slot > SLOT_WIFI) slot = SLOT_BRAND;
+        if (slot == SLOT_WIFI) {
+            expanded = false;
+            selected = SLOT_WIFI;
+        } else {
+            expanded = wantExpanded;
+            selected = expanded ? slot : SLOT_BRAND;
+        }
+    }
+
     boolean onLeft() {
         if (!expanded) {
             if (selected == SLOT_WIFI) {
@@ -73,7 +84,7 @@ final class HomeHeaderMenu {
             return false;
         }
         if (selected == SLOT_WIFI) {
-            selected = SLOT_MAGIC;
+            selected = SLOT_APP_MANAGER;
             return true;
         }
         if (selected > SLOT_BRAND) {
@@ -91,11 +102,11 @@ final class HomeHeaderMenu {
             }
             return false;
         }
-        if (selected < SLOT_MAGIC) {
+        if (selected < SLOT_APP_MANAGER) {
             selected++;
             return true;
         }
-        if (selected == SLOT_MAGIC) {
+        if (selected == SLOT_APP_MANAGER) {
             expanded = false;
             selected = SLOT_WIFI;
             return true;
@@ -135,19 +146,19 @@ final class HomeHeaderMenu {
         expanded = false;
         selected = SLOT_BRAND;
         if (slot == SLOT_SETTINGS) return Action.OPEN_SETTINGS;
-        if (slot == SLOT_ALL_APPS) return Action.OPEN_ALL_APPS;
         if (slot == SLOT_CONNECT) return Action.OPEN_CONNECT;
         if (slot == SLOT_MAGIC) return Action.OPEN_MAGIC_DESKTOP;
+        if (slot == SLOT_APP_MANAGER) return Action.OPEN_APP_MANAGER;
         return Action.NONE;
     }
 
     String describeSelected() {
-        if (selected == SLOT_WIFI) return "控制中心";
-        if (selected == SLOT_BRAND) return expanded ? "MarcoTV，按确定收起菜单" : "MarcoTV，按确定展开菜单";
+        if (selected == SLOT_WIFI) return "网络与 Wi-Fi";
+        if (selected == SLOT_BRAND) return expanded ? "Marco TV，按确定收起菜单" : "Marco TV，按确定展开菜单";
         if (selected == SLOT_SETTINGS) return "桌面设置";
-        if (selected == SLOT_ALL_APPS) return "全部应用";
-        if (selected == SLOT_CONNECT) return "Marco互联，用手机整理电视";
-        if (selected == SLOT_MAGIC) return "MagicDesktop，预览并调整桌面";
+        if (selected == SLOT_CONNECT) return "Marco 互联，用手机整理电视";
+        if (selected == SLOT_MAGIC) return "Magic Desktop，预览并调整桌面";
+        if (selected == SLOT_APP_MANAGER) return "应用管理";
         return BRAND_LABEL;
     }
 }

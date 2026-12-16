@@ -14,12 +14,12 @@ final class ArtworkStyle {
     }
 
     static Bitmap card(Drawable icon, boolean lean) {
-        int w = lean ? 512 : 640;
-        int h = lean ? 288 : 360;
-        return card(icon, w, h);
+        return card(icon, lean ? 512 : 640, lean ? 288 : 360);
     }
 
-    static Bitmap card(Drawable icon, int w, int h) {
+    static Bitmap card(Drawable icon, int width, int height) {
+        int w = Math.max(1, width);
+        int h = Math.max(1, height);
         Bitmap card = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         card.setHasMipMap(true);
         Canvas canvas = new Canvas(card);
@@ -49,7 +49,7 @@ final class ArtworkStyle {
 
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
         if (uniform) {
-            canvas.drawColor(edgeColor);
+            canvas.drawColor(0xFF000000 | edgeColor);
             int size = Math.round(h * 0.72f);
             int left = (w - size) / 2;
             int top = (h - size) / 2;
@@ -86,6 +86,7 @@ final class ArtworkStyle {
             icon.setBounds(left, top, left + size, top + size);
             icon.draw(canvas);
         }
+        card.setHasAlpha(false);
         return card;
     }
 

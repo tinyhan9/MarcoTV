@@ -63,6 +63,24 @@ public final class Ba002RelayChecks {
         for (long slot : Ba002RelayPolicy.SLOTS) if (slot <= 0) allPositive = false;
         check("all_slots_positive", allPositive);
 
+        // 默认桌面丢失（ResolverActivity）才自愈；用户主动换到别的桌面不能覆盖
+        check("repair_own_home_is_not_needed",
+                !Ba002RelayPolicy.shouldRepairHomeResolution(
+                        "com.xiaopaitech.plauncher.marcotv",
+                        "com.xiaopaitech.plauncher.marcotv.HomeActivity",
+                        "com.xiaopaitech.plauncher.marcotv"));
+        check("repair_resolver_triggers",
+                Ba002RelayPolicy.shouldRepairHomeResolution(
+                        "android", "com.android.internal.app.ResolverActivity",
+                        "com.xiaopaitech.plauncher.marcotv"));
+        check("repair_unresolved_triggers",
+                Ba002RelayPolicy.shouldRepairHomeResolution(
+                        null, null, "com.xiaopaitech.plauncher.marcotv"));
+        check("repair_other_launcher_does_not_trigger",
+                !Ba002RelayPolicy.shouldRepairHomeResolution(
+                        "com.other.launcher", "com.other.launcher.HomeActivity",
+                        "com.xiaopaitech.plauncher.marcotv"));
+
         System.out.println("OK " + passed + " BA002 relay policy checks");
     }
 

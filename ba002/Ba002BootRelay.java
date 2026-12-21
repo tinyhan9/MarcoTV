@@ -73,6 +73,7 @@ public final class Ba002BootRelay extends BroadcastReceiver {
         final Context app = context.getApplicationContext() != null
                 ? context.getApplicationContext() : context;
         trackForeground(app);
+        Ba002RoleGuard.requestCheck(app, "boot");
 
         Handler handler = new Handler(Looper.getMainLooper());
         for (int slot = 0; slot < Ba002RelayPolicy.SLOTS.length; slot++) {
@@ -98,6 +99,7 @@ public final class Ba002BootRelay extends BroadcastReceiver {
         Context app = context.getApplicationContext() != null
                 ? context.getApplicationContext() : context;
         trackForeground(app);
+        Ba002RoleGuard.requestCheck(app, "process-start");
         // 无条件启动。原来只在「HOME 不是本应用」时才起，因为 HOME 是自己的话
         // 重放 HOME 就够了。但小米电视 4A 和创维 8R710 这两台都证明了同一个问题：
         // 固件会在开机时用 startActivity 把自家桌面顶到前台，那条路绕开了 HOME 意图，
@@ -164,6 +166,11 @@ public final class Ba002BootRelay extends BroadcastReceiver {
         }
         homeResolvesToUs = ours;
         return ours;
+    }
+
+    /** 自愈成功后清掉缓存，下一次判断重新解析 HOME。 */
+    static void resetHomeResolutionCache() {
+        homeResolvesToUs = null;
     }
 
     private static void fire(Context context, int slot) {

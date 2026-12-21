@@ -66,4 +66,20 @@ final class Ba002RelayPolicy {
         }
         return false;
     }
+
+    /**
+     * HOME 解析是否掉进了系统选择框（或完全没有解析结果）。
+     *
+     * <p>只在「没有默认桌面、系统弹 ResolverActivity」时返回 true；用户主动把默认桌面
+     * 换成另一个 launcher 时不能抢回来，所以解析到其它包必须返回 false。
+     */
+    static boolean shouldRepairHomeResolution(String resolvedPackage,
+                                              String resolvedActivity,
+                                              String ownPackage) {
+        if (resolvedPackage == null || resolvedPackage.isEmpty()) return true;
+        if (resolvedPackage.equals(ownPackage)) return false;
+        return "android".equals(resolvedPackage)
+                && resolvedActivity != null
+                && resolvedActivity.contains("ResolverActivity");
+    }
 }

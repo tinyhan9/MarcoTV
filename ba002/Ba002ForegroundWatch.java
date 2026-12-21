@@ -69,6 +69,7 @@ final class Ba002ForegroundWatch {
 
     private volatile boolean running;
     private String lastReported;
+    private long ticks;
     private boolean warnedNoPermission;
     private boolean warnedNoProcesses;
 
@@ -106,10 +107,19 @@ final class Ba002ForegroundWatch {
                 Log.i(TAG, "poll -> " + front);
             if (front != null && !front.equals(lastReported)) {
                 lastReported = front;
+                if ("android".equals(front)) {
+                    // 固件把预先选好的 HOME 记录丢掉后，系统会停在 ResolverActivity。
+                    // 立刻触发一次回环 ADB 自愈，把默认桌面重新授予本应用。
+                    Ba002RoleGuard.requestCheck(context, "resolver");
+                }
                 if (!ownPackage.equals(front)) {
                     Log.i(TAG, "前台变成 " + front);
                     Ba002BootRelay.onForeignForeground(context, front);
                 }
+            }
+            if ((++ticks % 15L) == 0L) {
+                // 轮流检查 HOME role；只在解析到 ResolverActivity 时才动作。
+                Ba002RoleGuard.requestCheck(context, "watch");
             }
         } catch (Throwable e) {
             Log.w(TAG, "轮询失败", e);

@@ -2,7 +2,7 @@
 
 官方版在这台盒子上**装得上，但当不了桌面** —— 固件按包名前缀过滤 HOME 候选，官方包名 `com.pilipala.tvhome` 进不了列表。
 
-本分支就是解决这个问题的：包名改成 `com.xiaopaitech.plauncher.marcotv`，命中固件白名单前缀。当前版本 **0.26.0**，与上游完全对齐，功能一致。
+本分支就是解决这个问题的：包名改成 `com.xiaopaitech.plauncher.marcotv`，命中固件白名单前缀。当前版本 **0.26.3**，与上游完全对齐，功能一致。
 
 **下一步**
 
@@ -27,41 +27,67 @@
 </picture>
 </p>
 
-**把电视桌面做到 Apple TV 的质感，还免费。**
+**品牌设计与复用：** [MarcoTV 品牌视觉手册及固定模板](docs/brand/README.md)。新文档、网页、视频与跨项目素材统一从此处引用。
 
-作者：**Pilipala** · 当前版本：**0.26.0** · 协议：[GPL-3.0-only](LICENSE)
+**打开电视，先看到常用的应用、时间和天气。**
 
-Marco TV 是免费开源的 Android 电视桌面：横向卡片、连续焦点动画、4K 60fps 动态壁纸，顺滑得不像第三方桌面。Magic Desktop 29 项调整配 3D 实时预览，支持亮壁纸对比度全界面联动、桌面天气、时间配色自定义与单卡长宽封面定制；手机扫码传图、无线投屏、最近任务、本地备份一应俱全。Android 6.0 就能用，老电视还有 Lite 版。
+作者：**Pilipala** · 当前版本：**0.26.3** · 协议：[GPL-3.0-only](LICENSE)
+
+Marco TV 是免费开源的 Android 电视桌面。用遥控器长按卡片就能分组、更换封面，在顶栏再按上键就能调出控制中心。Magic Desktop 可以边调边看桌面布局，手机扫码还能传照片和视频做壁纸。标准版支持 Android 6.0 及以上，具体功能取决于设备和系统权限。
 
 > **本软件免费开源。如果你付费购买了本软件，请尽快向购买平台申请退款。**
 
-[![Marco TV 桌面，企鹅动态壁纸与实机界面](docs/images/readme-hero-desktop.jpg)](https://pilipala9919.github.io/MarcoTV/showcase/)
+**[官网下载（夸克 / 百度网盘）](https://marco.pilipala9919.com/tv/)** —— 国内下载认准官网 marco.pilipala9919.com，完全免费；收费的都是二开冒充，请勿付费。GitHub 只放源码、版本记录与校验文件。
 
-**[打开完整产品展示](https://pilipala9919.github.io/MarcoTV/showcase/)** · [GitHub 图文版：24 个模块逐项介绍](docs/产品介绍与功能展示.md)
+[![桌面 · 靛夜流光与常用应用](docs/showcase/assets/026-main.webp)](https://marco.pilipala9919.com/tv/#tour)
 
-3 张 0.14.4 实机截图、4 张 0.14.2 实机截图、11 张 0.14.1 实机截图、9 张 0.14.0 实机截图与标明版本的历史截图，按日常桌面、外观与操作、系统与媒体、维护与隐私分类。支持搜索、切换截图和放大查看。桌面及播放使用示例内容，私人应用、网络与记录已遮挡。
+**[观看 84 秒宣传片](https://marco.pilipala9919.com/tv/#tour)** · [查看完整实机图库](https://pilipala9919.github.io/MarcoTV/showcase/) · [GitHub 图文版](docs/产品介绍与功能展示.md)
 
-## 界面一览
+## 0.26.0 实机一览
 
-| | | |
+小米 MiTV-ASTP0 · Android 9 · Marco TV 0.26.0（57）。电视截图来自小米 MiTV-ASTP0，手机网页由电脑浏览器以移动尺寸连接该电视采集。已隐藏城市、网络名、局域网地址和配对二维码。应用需另行安装。
+
+| 控制中心 | 卡片分组 | Magic Desktop |
 | --- | --- | --- |
-| ![Magic Desktop](docs/images/readme-magic-desktop.jpg)<br>Magic Desktop | ![我的壁纸](docs/images/readme-wallpapers.jpg)<br>我的壁纸 | ![息屏时钟](docs/images/readme-clock.jpg)<br>息屏时钟 |
-| ![全部应用](docs/images/readme-apps.jpg)<br>全部应用 | ![双栏设置](docs/images/readme-settings.jpg)<br>双栏设置 | ![Marco 互联](docs/images/readme-connect.jpg)<br>Marco 互联 |
+| ![控制中心 · 音量、亮度与快捷功能](docs/showcase/assets/026-console.webp) | ![长按卡片 · 加入或移出分组](docs/showcase/assets/026-group.webp) | ![Magic Desktop · 卡片位置与实时预览](docs/showcase/assets/026-editnew.webp) |
+| 天气显示项 | 我的壁纸 | 时钟屏保 |
+| ![天气外观 · 温度范围与降雨概率](docs/showcase/assets/026-weatherclean.webp) | ![我的壁纸 · 动态壁纸画廊](docs/showcase/assets/026-bird.webp) | ![时钟屏保 · 时间与天气](docs/showcase/assets/026-idle.webp) |
 
-0.22.1 在 `0.22.0`（亮壁纸全界面自适应对比度、首页时间配色自定义与日期下方桌面天气模块）基础上，全量整合左上角可折叠顶栏菜单（`HomeHeaderMenu`）、设置页全屏 `PanelWindowTheme` 修复（消除四周漏出下层桌面）、默认窗口回拉守护与小米蓝牙遥控器长按音量兼容（含 TaskBridge v3 音量辅助与 5 秒让路），以及海信 JUOS 回拉去重/安全超时与动态壁纸降级恢复；同时搭配 **Marco TV Lite 0.4.0**（保持纯 API 14 / 零联网权限底线）。实机验证与覆盖范围见[验证记录](docs/验证范围.md)与[桌面启用验收](docs/一键桌面启用与验收.md)，新版设置路径见[使用说明](docs/使用说明.md)。
+### 手机互联、投屏与开机自启
+
+手机和电视连入同一局域网，扫码并在电视确认。网页可整理桌面、传文件，支持 DLNA 的视频应用可直接投屏。桌面启用向导按品牌和系统能力匹配方案，具体权限以电视提示为准。
+
+| 全部应用 | 桌面方案 | 手机网页与回执 |
+| --- | --- | --- |
+| ![全部应用 · 五列网格与置顶状态](docs/showcase/assets/026-apps5.webp) | ![按品牌和系统匹配方案 · 小米电视示例](docs/showcase/assets/026-brand2.webp) | ![Marco 互联网页 · 整理桌面与文件回执](docs/showcase/assets/026-link.webp) |
+| ![电视端 · 已接收文件](docs/showcase/assets/026-inbox2.webp) | ![无线投屏中心 · DLNA 已就绪](docs/showcase/assets/026-cast2.webp) | ![视频 App 投屏 · 选择电视](docs/showcase/assets/026-receive2.webp) |
 
 ## 下载与说明
 
-- **[受限系统兼容测试包](https://github.com/Pilipala9919/MarcoTV/releases/tag/v0.26.0)**：面向安装报错含 `not signature by tcl` 或拦截第三方桌面 `HOME` 的设备，提供 `MarcoTV-0.26.0-Restricted.apk`，移除 HOME 声明，使用 Home 兼容路线。尚待 TCL 安装、按键与重启实测，不能当作已适配；[先读测试说明](docs/受限系统兼容版测试说明.md)。
-
-- **[没有 U 盘？打开安装向导](https://marcotv.wlj9919.top/install/)**：Windows 电脑 / 安卓手机助手、电视浏览器、厂商接收入口，按条件选择路线。
-- [安装助手使用说明](installer/README.md)：**1.0.1** 内置经摘要校验的正式安装包（安装后可在桌面「系统与关于 → 软件更新」在线升级至 **0.26.0**），支持 `/8`–`/30` 私有网段查找与普通网络 ADB；无线配对码暂不支持。
-
-- [下载安装包（Releases）](https://github.com/Pilipala9919/MarcoTV/releases/latest)
+- **[官网下载（夸克 / 百度网盘）](https://marco.pilipala9919.com/tv/)**：国内下载认准官网，完全免费；收费的都是二开冒充，请勿付费。
+- **[没有 U 盘？打开安装向导](https://marco.pilipala9919.com/install/)**：Windows 电脑 / 安卓手机助手、电视浏览器、厂商接收入口，按条件选择路线。
+- [安装助手使用说明](installer/README.md)：**1.0.1** 内置经摘要校验的正式安装包（安装后可在桌面「系统与关于 → 软件更新」在线升级至 **0.26.3**），支持 `/8`–`/30` 私有网段查找与普通网络 ADB；无线配对码暂不支持。
+- 受限系统兼容测试包（特殊设备专用，普通用户请走官网下载）：[v0.26.3 测试包](https://github.com/Pilipala9919/MarcoTV/releases/tag/v0.26.3) 面向安装报错含 `not signature by tcl` 或拦截第三方桌面 `HOME` 的设备，提供 `MarcoTV-0.26.3-Restricted.apk`，移除 HOME 声明，使用 Home 兼容路线。尚待 TCL 安装、按键与重启实测，不能当作已适配；[先读测试说明](docs/受限系统兼容版测试说明.md)。
+- [源码与历史版本（Releases）](https://github.com/Pilipala9919/MarcoTV/releases)：只作源码、版本记录与校验文件核对用，国内下载请走官网。发版说明模板见 [docs/RELEASE_NOTES_TEMPLATE.md](docs/RELEASE_NOTES_TEMPLATE.md)。
 - [详细安装说明](docs/安装说明.md)：识别电视 → 开发者模式 → 未知来源 → ADB → 安装和授权 → 默认桌面 → 验收与撤销。
 - [详细使用说明](docs/使用说明.md)：遥控器、分类操作栏、卡片、壁纸、时钟、屏保、无线投屏、实时预览、设置排序。
 - [各品牌电视设置入口](docs/各品牌电视设置入口.md)：按系统与固件区分入口，标明资料与实测范围。
 - [常见问题](docs/常见问题.md) · [隐私说明](docs/隐私说明.md) · [构建说明](docs/构建说明.md)
+
+## 0.26.3 更新要点
+
+- **圣诞桌面视觉焕新（焦点落帽、金铃雪人环绕时钟与两款 4K 圣诞姐姐静态壁纸）**：应用卡片圣诞帽升级为「仅当前焦点卡片轻盈落帽微摆」，未选中卡片保持纯净极简；右上角时间移除数字顶部白弧，改为立体金色圣诞铃铛与迷你雪人斜对角环绕点缀并配冬青果节日问候；同步新增「圣诞松林 · 圣诞姐姐」与「暖灯木屋 · 圣诞姐姐」两款皮克斯半写实风格静态壁纸（内置壁纸库与在线 4K 壁纸中心同步提供 `3840×2160` 原画）。
+
+## 0.26.2 更新要点
+
+- **2026 圣诞节日限定桌面装扮与 3D 圣诞致谢舞台**：新增「节日限定桌面装扮」（默认在 `12.24–12.27` 自动开启、节后自动恢复纯净极简桌面，也可在「设置 → 通用与桌面 → 桌面外观」或 Magic Desktop 随时切换始终开启/关闭），为首页、文件夹与全部应用抽屉的每张卡片佩戴立体毛绒圣诞帽（选中放大时带物理惯性微摆），并在右上角时间点缀迷你圣诞帽、积雪微光与冬青果节日问候；同步内置 OpenGL ES 2.0 混合渲染的 3D 圣诞特别致谢舞台与遥控器交互拆信体验。
+- **Android 6.0–15 天气连通性、磁贴合成与全局焦点防裁切修复**：内置 `ISRG Root X1` 与 `HARICA 2021` 根证书并兼容 Android 7+ 域名安全配置主机名校验，修复老旧 Android 6–11 电视在线天气 HTTPS 连接失败问题；增强无横幅与方形伪横幅应用的 16:9 磁贴自动合成与深色透明图标对比度；升级设置页双栏连续滑动焦点与全局滚动边缘渐隐防裁切保护。
+- **存储配额治理、信号源热重绑、30 秒显示安全回滚与 Marco 互联升级**：新增在线壁纸磁盘 LRU 配额自动治理与残留临时文件清理、U 盘插拔实时刷新与 TCL 等 Android 14 固件 HDMI 物理端口漂移/互换自动重绑、系统设置空壳跳转防护、动态壁纸防黑屏闪烁、高渲染性能档位 30 秒安全确认自动回滚、右上角时钟旁「正在播放」灵动胶囊样式，以及 Marco 互联持续在线会话、PWA 桌面图标支持与手机切后台自动无感重连。
+
+## 0.26.1 更新要点
+
+- **切换全新双通道 OTA 升级架构（官网网盘优先 + 应用内直连代理）**：将标准版与受限版的在线更新通道切换至独立 `*-ota.json` 与 `/tv-ota/` 官网代理路线。本次 `0.26.1` 作为过渡切换版，老版本（`≤ 0.26.0`）会收到新版本提示并引导前往官网网盘手动覆盖安装（完整保留桌面布局与配置）；覆盖升级至 `0.26.1` 后，自下个版本起恢复应用内与官网网盘同步直连更新，GitHub Release 延迟 72 小时同步公开。
+- **稳定性与版本兼容性维护**：优化更新通道检测稳定性与发布校验流程，保持标准版与受限系统兼容版在 Android 6.0+ 电视与盒子上的流畅运行体验。
 
 ## 0.26.0 更新要点
 

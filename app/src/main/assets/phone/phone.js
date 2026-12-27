@@ -9,7 +9,7 @@ const queryCard=queryParams.get('card')||'';
 function selectTab(next){if(!next||!$(next))return;tab=next;document.querySelectorAll('.tab').forEach(s=>s.hidden=s.id!==tab);document.querySelectorAll('[data-tab]').forEach(n=>{if(n.dataset.tab===tab)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});window.scrollTo(0,0);}
 function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;}
 function toast(text){$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('toast').hidden=true,4500);}
-async function request(path,body){const opts={credentials:'same-origin',cache:'no-store',headers:{}};if(body!==undefined){opts.method='POST';opts.headers['Content-Type']='application/json';opts.headers['X-Marco-Csrf']=csrf;opts.body=JSON.stringify(body);}const res=await fetch(path,opts);const text=await res.text();let data;try{data=JSON.parse(text);}catch{data={error:text};}if(!res.ok)throw new Error(data.error||'操作未完成，请重试');return data;}
+async function request(path,body){const opts={credentials:'same-origin',cache:'no-store',headers:{}};if(body!==undefined){opts.method='POST';opts.headers['Content-Type']='application/json';opts.headers['X-Marco-Csrf']=csrf;opts.body=JSON.stringify(body);}const res=await fetch(path,opts);const text=await res.text();let data;try{data=JSON.parse(text);}catch{data={error:text};}if(!res.ok){const err=new Error(data.error||'操作未完成，请重试');err.status=res.status;throw err;}return data;}
 async function refresh(render=true){try{const next=await request('/state');csrf=next.csrf;if(state&&next.revision!==state.revision&&Object.keys(draft).length){draft={};editVersion=null;toast('电视上的设置已变化，未保存预览已取消');}state=next;connected();if(render&&!drag&&!$('sheet').open)draw();}catch(e){$('connection').textContent='连接中断 · 请检查电视与网络';throw e;}}
 function findTileById(id){if(!state||!id)return null;for(const row of (state.rows||[]))for(const t of (row.tiles||[]))if(t.id===id)return t;for(const t of (state.hidden||[]))if(t.id===id)return t;return null;}
 function connected(){$('pair').hidden=true;$('connected').hidden=false;$('tabs').hidden=false;$('heading').textContent='把桌面整理成你的样子。';$('connection').textContent=state.model+' · 已连接';if(!initialTabApplied){initialTabApplied=true;const wanted=queryTab||state.initialTab;if(wanted&&$(wanted))selectTab(wanted);}if(!initialCardApplied){const wantedCard=queryCard||state.initialCard;if(wantedCard){const target=findTileById(wantedCard);if(target){initialCardApplied=true;setTimeout(()=>cardSheet(target),60);}}}}
@@ -166,7 +166,7 @@ $('save').onclick=async()=>{clearTimeout(previewTimer);await sendPreview();if(aw
 $('cancel').onclick=async()=>{clearTimeout(previewTimer);await previewChain;draft={};editVersion=null;await act({op:'cancel'});};
 $('add').onclick=async()=>{const body=sheet('添加应用');body.append(el('p','正在读取电视已安装应用…'));try{const data=await request('/apps');body.replaceChildren();const input=el('input');input.placeholder='搜索名称或包名';const list=el('div');body.append(input,list);function render(){list.replaceChildren();for(const a of data.apps.filter(a=>(a.name+' '+a.id).toLowerCase().includes(input.value.toLowerCase())))button(list,a.name,()=>chooseEntry(a));}input.oninput=render;render();}catch(e){body.replaceChildren(el('p',e.message));}};
 async function chooseEntry(app){const body=sheet('选择启动入口 · '+app.name);body.append(el('p','正在检查可用页面…'));try{const data=await request('/entries?id='+encodeURIComponent(app.id));body.replaceChildren();if(!data.entries.length)body.append(el('p',data.message||'此应用没有可用公开入口'));for(const e of data.entries)button(body,e.name+' · '+e.component.split('/').pop(),async()=>{if(await act({op:'add',component:e.component})){$('sheet').close();toast('已加入我的应用');setTimeout(()=>refresh().catch(()=>{}),800);}});}catch(e){body.replaceChildren(el('p',e.message));}}
-for(const [i,name] of ['雾蓝海岸','暖沙丘','极夜山脊','峡谷'].entries())button($('builtins'),name,()=>act({op:'wallpaper',index:i}));
+for(const [i,name] of ['雾蓝海岸','暖沙丘','极夜山脊','峡谷','圣诞松林','暖灯木屋'].entries())button($('builtins'),name,()=>act({op:'wallpaper',index:i}));
 $('photo').onchange=async()=>{const file=$('photo').files[0];if(!file)return;if(file.size>50*1024*1024){toast('请选择小于 50 MB 的图片');return;}if($('photoName'))$('photoName').value=file.name.replace(/\.[^.]+$/,'').slice(0,28);const url=URL.createObjectURL(file),next=new Image();next.onload=()=>{URL.revokeObjectURL(url);if(next.naturalWidth*next.naturalHeight>100000000){toast('图片像素过大，请在相册缩小后重试');return;}image=next;$('crop').hidden=false;$('zoom').value=100;$('cropX').value=50;$('cropY').value=50;crop();};next.onerror=()=>{URL.revokeObjectURL(url);toast('图片无法读取，请选择 JPEG、PNG 或 WebP');};next.src=url;};
 if($('videoWallpaper'))$('videoWallpaper').onchange=()=>{const f=$('videoWallpaper').files[0];if(!f)return;if(f.size>80*1024*1024){toast('动态壁纸视频请小于 80 MB');$('videoWallpaper').value='';return;}videoFile=f;if(videoObjectUrl)URL.revokeObjectURL(videoObjectUrl);videoObjectUrl=URL.createObjectURL(f);$('videoPreview').src=videoObjectUrl;$('videoPreviewBox').hidden=false;if($('videoName'))$('videoName').value=f.name.replace(/\.[^.]+$/,'').slice(0,28);$('videoStatus').textContent='已选择：'+f.name+'（'+(f.size/1048576).toFixed(1)+' MB）';};
 if($('uploadVideo'))$('uploadVideo').onclick=async()=>{if(!videoFile)return;$('uploadVideo').disabled=true;try{$('videoProgress').hidden=false;$('videoProgress').value=0;$('videoStatus').textContent='正在上传动态壁纸并生成首帧缩略图…';const title=($('videoName')?$('videoName').value.trim():'')||videoFile.name;state=await upload('/upload-video',videoFile,n=>$('videoProgress').value=n,{'X-Marco-Wallpaper-Name':encodeURIComponent(title),'X-Marco-File-Name':encodeURIComponent(videoFile.name)});draw();$('videoStatus').textContent='已保存到「我的壁纸」并设为动态壁纸';$('videoWallpaper').value='';}catch(e){$('videoStatus').textContent=e.message;}finally{$('uploadVideo').disabled=false;$('videoProgress').hidden=true;}};
@@ -213,10 +213,57 @@ $('backup').onclick=async()=>{$('backup').disabled=true;try{await download('/bac
 $('restore').onchange=async()=>{const f=$('restore').files[0];if(!f)return;if(f.size>128*1024*1024){toast('备份不得超过 128 MB');return;}try{const d=await upload('/restore',f,n=>$('restoreStatus').textContent='上传 '+n+'%');$('restoreStatus').textContent=d.message;}catch(e){$('restoreStatus').textContent=e.message;}$('restore').value='';};
 $('diagnostics').onclick=async()=>{try{const r=await fetch('/diagnostics');if(!r.ok)throw new Error('连接已失效，请重新连接');report=await r.text();$('report').textContent=report;$('report').hidden=false;$('downloadReport').hidden=false;}catch(e){toast(e.message);}};
 $('downloadReport').onclick=()=>saveBlob(new Blob([report],{type:'text/plain;charset=utf-8'}),'MarcoTV-diagnostic.txt');
-$('disconnect').onclick=async()=>{try{await act({op:'cancel'});await request('/action',{op:'disconnect'});}catch{}state=null;draft={};$('connected').hidden=true;$('tabs').hidden=true;$('pair').hidden=false;$('connection').textContent='连接已关闭，请在电视重新开启';};
+$('disconnect').onclick=async()=>{clearTimeout(pairTimer);try{sessionStorage.removeItem('marco_pair_code');sessionStorage.removeItem('marco_pair_nonce');}catch{}try{await act({op:'cancel'});await request('/action',{op:'disconnect'});}catch{}state=null;draft={};$('code').value='';$('pairStatus').textContent='';$('connected').hidden=true;$('tabs').hidden=true;$('pair').hidden=false;$('connection').textContent='连接已关闭，请在电视重新开启';};
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>selectTab(b.dataset.tab));
-const seed=location.hash.slice(1);if(/^[a-f0-9]{32}$/.test(seed))$('code').value=seed;history.replaceState(null,'',location.pathname);
-let nonce;try{const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);nonce=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');}catch{$('pairStatus').textContent='浏览器不支持安全连接，请换用系统浏览器';}
-$('connect').onclick=async()=>{if(!nonce)return;clearTimeout(pairTimer);$('connect').disabled=true;async function poll(){try{const d=await request('/pair',{code:$('code').value.trim(),nonce});if(d.status==='connected'){csrf=d.csrf;await refresh();$('connect').disabled=false;}else{$('pairStatus').textContent='请在电视选择“允许连接”…';pairTimer=setTimeout(poll,1800);}}catch(e){$('pairStatus').textContent=e.message;$('connect').disabled=false;}}poll();};
-refresh().catch(()=>{$('connection').textContent='等待连接 · 仅限家庭局域网';if(seed)$('connect').click();});
-setInterval(()=>{if(state&&!document.hidden&&!$('sheet').open&&!drag&&!pending&&!Object.keys(draft).length)refresh().catch(()=>{});},5000);
+const seed=location.hash.slice(1);let cachedCode='';try{if(/^[a-f0-9]{32}$/.test(seed)){sessionStorage.setItem('marco_pair_code',seed);cachedCode=seed;}else{cachedCode=sessionStorage.getItem('marco_pair_code')||'';}}catch{}if(/^[a-f0-9]{32}$/.test(seed||cachedCode))$('code').value=seed||cachedCode;history.replaceState(null,'',location.pathname+location.search);
+let nonce='';try{const savedNonce=sessionStorage.getItem('marco_pair_nonce')||'';if(/^[a-f0-9]{32}$/.test(savedNonce)){nonce=savedNonce;}else{const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);nonce=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');try{sessionStorage.setItem('marco_pair_nonce',nonce);}catch{}}}catch{try{const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);nonce=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');}catch{$('pairStatus').textContent='浏览器不支持安全连接，请换用系统浏览器';}}
+function startPairPolling(codeVal){
+ if(!nonce||!codeVal)return;
+ clearTimeout(pairTimer);
+ $('connect').disabled=true;
+ async function poll(){
+  try{
+   const d=await request('/pair',{code:codeVal,nonce});
+   if(d.status==='connected'){
+    csrf=d.csrf;
+    try{sessionStorage.removeItem('marco_pair_code');}catch{}
+    await refresh();
+    $('connect').disabled=false;
+   }else{
+    $('pairStatus').textContent='请在电视选择“允许连接”…';
+    pairTimer=setTimeout(poll,1800);
+   }
+  }catch(e){
+   if(e&&((e.status===403)||(e.status===410))){try{sessionStorage.removeItem('marco_pair_code');}catch{}}
+   $('pairStatus').textContent=e.message;
+   $('connect').disabled=false;
+  }
+ }
+ poll();
+}
+$('connect').onclick=()=>{if(!nonce)return;startPairPolling($('code').value.trim());};
+let reconnecting=false;
+async function resumeConnection(){
+ if(reconnecting||pending||drag)return;
+ reconnecting=true;
+ try{
+  for(const delay of [0,380,1200]){
+   if(delay)await new Promise(r=>setTimeout(r,delay));
+   try{await refresh();return;}catch{}
+  }
+  let saved='';try{saved=sessionStorage.getItem('marco_pair_code')||'';}catch{}
+  if(!state&&saved&&nonce){
+   if(!$('code').value.trim())$('code').value=saved;
+   try{
+    const d=await request('/pair',{code:saved,nonce});
+    if(d.status==='connected'){csrf=d.csrf;try{sessionStorage.removeItem('marco_pair_code');}catch{}await refresh();}
+    else if(d.status==='pending'){startPairPolling(saved);}
+   }catch(e){if(e&&((e.status===403)||(e.status===410))){try{sessionStorage.removeItem('marco_pair_code');}catch{}}}
+  }
+ }catch{}finally{reconnecting=false;}
+}
+refresh().catch(()=>{$('connection').textContent='等待连接 · 仅限家庭局域网';if(seed)$('connect').click();else if(cachedCode)resumeConnection();});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)resumeConnection();});
+window.addEventListener('pageshow',()=>{resumeConnection();});
+window.addEventListener('online',()=>{resumeConnection();});
+setInterval(()=>{if(state&&!document.hidden&&!$('sheet').open&&!drag&&!pending&&!reconnecting&&!Object.keys(draft).length)refresh().catch(()=>{});},5000);

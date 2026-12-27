@@ -1,10 +1,10 @@
 {
-  "version": "0.26.0",
-  "version_code": 57,
-  "date": "2026-12-15",
+  "version": "0.26.3",
+  "version_code": 60,
+  "date": "2026-12-25",
   "release_channel": "stable",
-  "apk_sha256": "8fff881c4b8f5be2757b026dc78fb5b9e6a2be5d9ad1bbad52a1eca9c3796566",
-  "restricted_apk_sha256": "a196c50c8dd602df1444388aaf4644baaf21815986f501c7ae268c0c3cc5d265",
+  "apk_sha256": "4e55b8e4caa975ff58b258e84877fcc450fc4f4ce4bd1660a92791ec4e395f13",
+  "restricted_apk_sha256": "d86e0d0a0a5149d01ddde0579ddb752f73f4383f2d438a22fbf1084aa0b2387f",
   "signer_sha256": "484874b8ec541bfb73f10bb584e8f814cb81ba08ec0926cebe4aa94f407c74c9",
   "hardware_baseline": {
     "model": "Xiaomi MiTV-ASTP0",
@@ -19,7 +19,7 @@
     ]
   },
   "release_checks": {
-    "offline_suites_passed": 40,
+    "offline_suites_passed": 43,
     "installation_web_route_combinations": 72,
     "drawer_home_device_apk_compiled": true,
     "lite_edition_checks_passed": 39

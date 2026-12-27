@@ -44,7 +44,7 @@ final class SettingsCatalog {
         specs.put("ambient_source",new int[]{0,1,0});
         specs.put("ambient_sleep_minutes",new int[]{0,240,60});
         specs.put("wallpaper_dim",new int[]{0,100,10});
-        specs.put("wallpaper_builtin",new int[]{0,3,0});
+        specs.put("wallpaper_builtin",new int[]{0,5,0});
         specs.put("recent_size",new int[]{60,120,100});
         specs.put("recent_spacing",new int[]{80,360,210});
         specs.put("recent_tilt",new int[]{0,18,7});
@@ -54,9 +54,11 @@ final class SettingsCatalog {
         specs.put("recent_limit",new int[]{3,20,10});
         specs.put("recent_double_ms",new int[]{200,700,400});
         specs.put("auto_launch_kind",new int[]{0,1,0});
+        specs.put("now_playing_style",new int[]{0,1,0});
+        specs.put("festive_dress_mode",new int[]{0,2,0});
         INT_SPECS=Collections.unmodifiableMap(specs);
         Set<String> home=new LinkedHashSet<>(specs.keySet());
-        home.addAll(Arrays.asList("auto_compose_tiles","control_center_enabled","launch_transition_enabled","key_sound_enabled","auto_launch_id","auto_launch_label","ambient_enabled","ambient_pure_wallpaper","ambient_weather","weather_enabled","weather_show_icon","weather_show_current","weather_show_range","weather_show_city","weather_icon_colorful","now_playing","recent_enabled","recent_wake","tv_sort","wallpaper_label","wallpaper_id","order_tv","order_inputs","order_favorites","order_other"));
+        home.addAll(Arrays.asList("auto_compose_tiles","control_center_enabled","left_edge_menu_enabled","launch_transition_enabled","key_sound_enabled","auto_launch_id","auto_launch_label","ambient_enabled","ambient_pure_wallpaper","ambient_weather","weather_enabled","weather_show_icon","weather_show_current","weather_show_range","weather_show_city","weather_icon_colorful","now_playing","recent_enabled","recent_wake","tv_sort","wallpaper_label","wallpaper_id","order_tv","order_inputs","order_favorites","order_other"));
         HOME_KEYS=Collections.unmodifiableSet(home);
     }
     static int[] range(String key){
@@ -77,17 +79,20 @@ final class SettingsCatalog {
         if(group.equals("cards"))return Arrays.asList("favorites","hidden","pinned","manual_apps","pin_order","folders",
                 "shelf_order","shelf_hidden","shelf_custom_ids",
                 "shelf_tv_add","shelf_tv_remove","shelf_other_remove").contains(key)
-                ||key.matches("(name|cover|manual|size|icon):.{1,500}")||validFolderId(key)
+                ||key.matches("(name|cover|manual|size|icon|hdmi_port):.{1,500}")||validFolderId(key)
                 ||validCustomGroupId(key)||key.matches("gname:group:[a-z0-9_-]{1,64}");
         if(group.equals("cast"))return key.equals("cast_mode")||key.equals("cast_confirm");
         return group.equals("menu_order")&&ORDER_KEYS.contains(key);
     }
     static String expectedType(String group,String key){
         if(group.equals("menu_order"))return "s";
-        if(group.equals("cards"))return (key.contains(":")||key.equals("pin_order")||key.equals("shelf_order"))?"s":"set";
+        if(group.equals("cards")){
+            if(key.startsWith("hdmi_port:"))return "i";
+            return (key.contains(":")||key.equals("pin_order")||key.equals("shelf_order"))?"s":"set";
+        }
         if(group.equals("cast"))return key.equals("cast_confirm")?"b":"i";
         if(key.startsWith("opened:"))return "l";
-        if(key.equals("auto_compose_tiles")||key.equals("control_center_enabled")||key.equals("launch_transition_enabled")||key.equals("key_sound_enabled")||key.equals("ambient_enabled")||key.equals("ambient_pure_wallpaper")||key.equals("ambient_weather")
+        if(key.equals("auto_compose_tiles")||key.equals("control_center_enabled")||key.equals("left_edge_menu_enabled")||key.equals("launch_transition_enabled")||key.equals("key_sound_enabled")||key.equals("ambient_enabled")||key.equals("ambient_pure_wallpaper")||key.equals("ambient_weather")
                 ||key.equals("weather_enabled")||key.equals("weather_show_icon")||key.equals("weather_show_current")
                 ||key.equals("weather_show_range")||key.equals("weather_show_city")||key.equals("weather_icon_colorful")
                 ||key.equals("now_playing")||key.equals("recent_enabled")||key.equals("recent_wake"))return "b";

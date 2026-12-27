@@ -13,13 +13,20 @@ final class ClockScene {
     static final String[] STYLES={"现代宽体","修长窄体","柔圆错倾","雅致衬线"};
     private static final float[] TILT_FACTORS={-.85f,.65f,-.55f,1f};
     private static Typeface[] sharedFaces;
+    private static Bitmap sharedClockBells;
+    private static Bitmap sharedClockSnowman;
+    private static boolean sharedClockOrnamentsLoaded;
+    private static final PorterDuffColorFilter ORNAMENT_SHADOW_FILTER=new PorterDuffColorFilter(0xFF06080E,PorterDuff.Mode.SRC_IN);
+    private final Context appContext;
     private final Typeface[] faces;
     private final int defaultClockSize;
     private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG|Paint.LINEAR_TEXT_FLAG);
     private final Paint imagePaint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
     private final RectF clockRect=new RectF();
     private final RectF weatherOval=new RectF();
+    private final RectF festiveRect=new RectF();
     private final Path weatherPath=new Path();
+    private final Path festivePath=new Path();
     private final Typeface medium=Typeface.create("sans-serif-medium",Typeface.NORMAL);
     private SimpleDateFormat time=new SimpleDateFormat("HH:mm",Locale.ROOT);
     private final SimpleDateFormat date=new SimpleDateFormat("M月d日  EEEE",Locale.CHINA);
@@ -27,6 +34,9 @@ final class ClockScene {
     private Bitmap clockBitmap;
     private String cachedTime="",cachedDate="";
     private long cachedDay=Long.MIN_VALUE;
+    private int cachedFestiveMode=-1;
+    private boolean cachedFestiveActive;
+    private String cachedFestiveDate="";
     private int cachedStyle=-1,cachedTilt=-1,bitmapGlyphHeight;
     private int cachedFilterColor,cachedShadowColor;
     private PorterDuffColorFilter colorFilter,shadowFilter;
@@ -45,6 +55,7 @@ final class ClockScene {
         this(context,96);
     }
     ClockScene(Context context,int defaultClockSize){
+        this.appContext=context;
         this.defaultClockSize=defaultClockSize;
         synchronized(ClockScene.class){
             if(sharedFaces==null){
@@ -170,13 +181,16 @@ final class ClockScene {
             cachedTime="";
             cachedDate="";
             cachedDay=Long.MIN_VALUE;
+            cachedFestiveMode=-1;
         }
         long now=System.currentTimeMillis();
         long day=(now+currentZone.getOffset(now))/86400000L;
+        int festiveMode=Math.max(0,Math.min(2,prefs.getInt("festive_dress_mode",defaultClockSize==96?2:0)));
         nowDate.setTime(now);
         String shown=time.format(nowDate);
         Layout glyphs=layout(prefs);
         int style=style(prefs),tilt=tilt(prefs,style);
+        boolean dayChanged=(day!=cachedDay);
         // Only rebuild on minute/style/tilt changes. The same pixels are scaled
         // throughout a screensaver transition, including the tilted numerals.
         if(clockBitmap==null||!shown.equals(cachedTime)||style!=cachedStyle||tilt!=cachedTilt){
@@ -187,10 +201,16 @@ final class ClockScene {
             cachedDay=day;
             cachedStyle=style;
             cachedTilt=tilt;
-        }else if(day!=cachedDay||cachedDate.isEmpty()){
+            dayChanged=true;
+        }else if(dayChanged||cachedDate.isEmpty()){
             cachedDate=date.format(nowDate);
             cachedDay=day;
+            dayChanged=true;
         }
+        if(dayChanged||festiveMode!=cachedFestiveMode){
+            updateFestiveDateState(festiveMode,now,currentZone);
+        }
+        String shownDate=cachedFestiveActive?cachedFestiveDate:cachedDate;
         float ratio=size(prefs,pure?0f:ambient)/280;
         int glow=prefs.getInt("ambient_clock_brightness",100);
         int ink=resolvedInk(prefs,ambient,pure);
@@ -216,6 +236,9 @@ final class ClockScene {
         imagePaint.setAlpha(mainAlpha);
         c.drawBitmap(clockBitmap,null,clockRect,imagePaint);
         imagePaint.setColorFilter(null);
+        if(cachedFestiveActive&&!pure){
+            drawFestiveClockNumeralAccents(c,ratio,clockVis,darkInk);
+        }
         float dateY=72+bitmapGlyphHeight*ratio+36;
         p.setShader(null);
         p.setStyle(Paint.Style.FILL);
@@ -224,14 +247,22 @@ final class ClockScene {
         p.setTextAlign(Paint.Align.RIGHT);
         float dateAlpha01=(darkInk?(0.86f+0.10f*ambient):(0.66f+0.24f*ambient))*clockVis;
         if(shadowPct>0){
-            int sc=DesktopContrast.contrastShadowColor(ink,shadowPct,0.85f*clockVis);
+            int sc=DesktopContrast.contrastShadowColor(ink,shadowPct,(darkInk?0.94f:0.85f)*clockVis);
             if(Color.alpha(sc)>1){
                 p.setColor(sc);
-                c.drawText(cachedDate,1798,dateY+1.6f,p);
+                if(darkInk){
+                    c.drawText(shownDate,1798-1.2f,dateY,p);
+                    c.drawText(shownDate,1798+1.2f,dateY,p);
+                }
+                c.drawText(shownDate,1798,dateY+1.6f,p);
             }
         }
         p.setColor(DesktopContrast.withAlpha(ink,dateAlpha01));
-        c.drawText(cachedDate,1798,dateY,p);
+        c.drawText(shownDate,1798,dateY,p);
+        if(cachedFestiveActive&&!pure){
+            float dateLeftX=1798f-p.measureText(shownDate);
+            drawFestiveHollySprig(c,dateLeftX-16f,dateY-8.2f,dateAlpha01,darkInk);
+        }
         drawWeather(c,prefs,ambient,pure,clockVis,ink,shadowPct,dateY,now);
         if(!pure&&ambient>.01f){
             p.setTextSize(15);
@@ -239,6 +270,146 @@ final class ClockScene {
             p.setTextAlign(Paint.Align.LEFT);
             c.drawText("MARCO TV  /  Pilipala",112,985,p);
         }
+    }
+    private void updateFestiveDateState(int festiveMode,long nowMs,TimeZone tz){
+        cachedFestiveMode=festiveMode;
+        if(festiveMode==2){
+            cachedFestiveActive=false;
+            cachedFestiveDate=cachedDate;
+            return;
+        }
+        Calendar cal=Calendar.getInstance(tz);
+        cal.setTimeInMillis(nowMs);
+        int month1=cal.get(Calendar.MONTH)+1;
+        int dom=cal.get(Calendar.DAY_OF_MONTH);
+        boolean inWindow=(month1==12&&dom>=24&&dom<=27);
+        cachedFestiveActive=(festiveMode==1)||inWindow;
+        if(!cachedFestiveActive){
+            cachedFestiveDate=cachedDate;
+            return;
+        }
+        String suffix=(month1==12&&dom==24)?" · 平安夜":((month1==12&&dom==25)?" · 圣诞快乐":(inWindow?" · 圣诞季":" · 圣诞快乐"));
+        cachedFestiveDate=cachedDate+suffix;
+    }
+    private void ensureClockOrnamentsLoaded(){
+        if(sharedClockOrnamentsLoaded||appContext==null)return;
+        synchronized(ClockScene.class){
+            if(sharedClockOrnamentsLoaded)return;
+            sharedClockOrnamentsLoaded=true;
+            sharedClockBells=decodeOrnamentAsset("christmas/clock_bells.webp");
+            sharedClockSnowman=decodeOrnamentAsset("christmas/clock_snowman.webp");
+        }
+    }
+    private Bitmap decodeOrnamentAsset(String assetPath){
+        java.io.InputStream in=null;
+        try{
+            in=appContext.getAssets().open(assetPath);
+            BitmapFactory.Options opts=new BitmapFactory.Options();
+            opts.inScaled=false;
+            opts.inPreferredConfig=Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeStream(in,null,opts);
+        }catch(Throwable ignored){
+            return null;
+        }finally{
+            if(in!=null)try{in.close();}catch(Throwable ignored){}
+        }
+    }
+    private void drawFestiveClockNumeralAccents(Canvas c,float ratio,float clockVis,boolean darkInk){
+        float clockW=clockRect.width();
+        float clockH=clockRect.height();
+        if(clockW<=12f||clockH<=12f)return;
+        ensureClockOrnamentsLoaded();
+
+        // 1. Gleaming 3D golden sleigh bells with holly bow perched at the top-left corner of the time
+        Bitmap bells=sharedClockBells;
+        if(bells!=null&&!bells.isRecycled()){
+            float bellW=Math.max(28f,Math.min(78f,clockH*0.64f));
+            float bellH=bellW*(bells.getHeight()/(float)Math.max(1,bells.getWidth()));
+            float pivotX=clockRect.left+bellW*0.06f;
+            float pivotY=clockRect.top+bellH*0.14f;
+            float left=-bellW*0.52f;
+            float top=-bellH*0.48f;
+            int save=c.save();
+            c.translate(pivotX,pivotY);
+            c.rotate(-12f);
+            int shA=Math.round(78f*clockVis);
+            if(shA>2){
+                festiveRect.set(left+bellW*0.02f,top+bellH*0.05f,left+bellW*1.02f,top+bellH*1.05f);
+                imagePaint.setColorFilter(ORNAMENT_SHADOW_FILTER);
+                imagePaint.setAlpha(shA);
+                c.drawBitmap(bells,null,festiveRect,imagePaint);
+            }
+            festiveRect.set(left,top,left+bellW,top+bellH);
+            imagePaint.setColorFilter(null);
+            imagePaint.setAlpha(Math.round(255f*clockVis));
+            c.drawBitmap(bells,null,festiveRect,imagePaint);
+            c.restoreToCount(save);
+        }
+
+        // 2. Adorable 3D miniature snowman standing cheerfully beside the bottom-right shoulder of the time
+        Bitmap snowman=sharedClockSnowman;
+        if(snowman!=null&&!snowman.isRecycled()){
+            float snowH=Math.max(36f,Math.min(96f,clockH*0.86f));
+            float snowW=snowH*(snowman.getWidth()/(float)Math.max(1,snowman.getHeight()));
+            float maxRight=1906f;
+            float pivotX=Math.min(clockRect.right+snowW*0.50f+4f,maxRight-snowW*0.50f);
+            float pivotY=clockRect.bottom-snowH*0.42f+Math.min(12f,clockH*0.10f);
+            float left=-snowW*0.50f;
+            float top=-snowH*0.50f;
+            int save=c.save();
+            c.translate(pivotX,pivotY);
+            c.rotate(4f);
+            int shA=Math.round(82f*clockVis);
+            if(shA>2){
+                festiveRect.set(left+snowW*0.02f,top+snowH*0.05f,left+snowW*1.02f,top+snowH*1.05f);
+                imagePaint.setColorFilter(ORNAMENT_SHADOW_FILTER);
+                imagePaint.setAlpha(shA);
+                c.drawBitmap(snowman,null,festiveRect,imagePaint);
+            }
+            festiveRect.set(left,top,left+snowW,top+snowH);
+            imagePaint.setColorFilter(null);
+            imagePaint.setAlpha(Math.round(255f*clockVis));
+            c.drawBitmap(snowman,null,festiveRect,imagePaint);
+            c.restoreToCount(save);
+        }
+    }
+    private void drawFestiveHollySprig(Canvas c,float cx,float cy,float alpha01,boolean darkInk){
+        float a=Math.max(0f,Math.min(1f,alpha01));
+        if(a<=0.02f)return;
+        int save=c.save();
+        c.translate(cx,cy);
+        p.setShader(null);
+        p.setStyle(Paint.Style.FILL);
+        // Subtle contrast halo on dark or bright wallpaper
+        int leafCol=Color.argb(Math.round(238f*a),darkInk?34:56,darkInk?132:182,darkInk?78:106);
+        int berryCol=Color.argb(Math.round(248f*a),228,54,62);
+        int glintCol=Color.argb(Math.round(210f*a),255,228,220);
+
+        // Two angled holly leaves
+        for(int dir=-1;dir<=1;dir+=2){
+            int ls=c.save();
+            c.rotate(dir*34f-8f);
+            festivePath.reset();
+            festivePath.moveTo(0f,0f);
+            festivePath.quadTo(dir*4.5f,-5.5f,dir*10.5f,-4.2f);
+            festivePath.quadTo(dir*6.5f,1.6f,0f,0f);
+            festivePath.close();
+            p.setColor(leafCol);
+            c.drawPath(festivePath,p);
+            c.restoreToCount(ls);
+        }
+        // Trio of warm crimson holly berries + tiny specular glints
+        c.drawCircle(-2.2f,1.6f,2.7f,berryPaint(berryCol));
+        c.drawCircle(2.4f,1.8f,2.6f,berryPaint(berryCol));
+        c.drawCircle(0.2f,-1.6f,2.8f,berryPaint(berryCol));
+        p.setColor(glintCol);
+        c.drawCircle(-2.9f,0.9f,0.8f,p);
+        c.drawCircle(-0.5f,-2.3f,0.85f,p);
+        c.restoreToCount(save);
+    }
+    private Paint berryPaint(int color){
+        p.setColor(color);
+        return p;
     }
     private void drawWeather(Canvas c,SharedPreferences prefs,float ambient,boolean pure,
                              float clockVis,int ink,int shadowPct,float dateY,long now){
@@ -270,13 +441,18 @@ final class ClockScene {
         p.setTextAlign(Paint.Align.RIGHT);
         float baselineY=dateY+33f*wScale;
         float iconCenterY=baselineY-7.4f*wScale;
-        float alpha01=(DesktopContrast.isDarkInk(ink)?0.88f:0.84f)*weatherVis;
+        boolean darkWeatherInk=DesktopContrast.isDarkInk(ink);
+        float alpha01=(darkWeatherInk?0.88f:0.84f)*weatherVis;
         float cursorX=1798f;
         if(!precipText.isEmpty()){
             if(shadowPct>0){
-                int sc=DesktopContrast.contrastShadowColor(ink,shadowPct,0.8f*weatherVis);
+                int sc=DesktopContrast.contrastShadowColor(ink,shadowPct,(darkWeatherInk?0.92f:0.8f)*weatherVis);
                 if(Color.alpha(sc)>1){
                     p.setColor(sc);
+                    if(darkWeatherInk){
+                        c.drawText(precipText,cursorX-1.1f,baselineY,p);
+                        c.drawText(precipText,cursorX+1.1f,baselineY,p);
+                    }
                     c.drawText(precipText,cursorX,baselineY+1.4f,p);
                 }
             }
@@ -290,9 +466,13 @@ final class ClockScene {
         if(!mainText.isEmpty()){
             p.setTextAlign(Paint.Align.RIGHT);
             if(shadowPct>0){
-                int sc=DesktopContrast.contrastShadowColor(ink,shadowPct,0.8f*weatherVis);
+                int sc=DesktopContrast.contrastShadowColor(ink,shadowPct,(darkWeatherInk?0.92f:0.8f)*weatherVis);
                 if(Color.alpha(sc)>1){
                     p.setColor(sc);
+                    if(darkWeatherInk){
+                        c.drawText(mainText,cursorX-1.1f,baselineY,p);
+                        c.drawText(mainText,cursorX+1.1f,baselineY,p);
+                    }
                     c.drawText(mainText,cursorX,baselineY+1.4f,p);
                 }
             }

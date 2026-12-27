@@ -339,7 +339,7 @@ REPO_BRANCH = "ba002"
 #   上游 0.21.4 = 47  →  本分支 471（大于 462，仍是升级）
 #
 # 每次本分支单独发修订版时 +1；上游发新版时归 0 或保留（结果都会变大）。
-RELEASE_REVISION = 1
+RELEASE_REVISION = 0
 VERSION_CODE_SCALE = 10
 FEED_PATH = "docs/updates/"
 
@@ -355,14 +355,14 @@ UPDATE_MIRROR_NEW = (
 )
 
 UPDATE_FEEDS_OLD = """        String name=(BuildEdition.RESTRICTED?"restricted-":"")+channel;
-        return new String[]{MIRROR+"updates/"+name+".json",FEED+name+".json"};"""
+        return new String[]{MIRROR+"updates/"+name+"-ota.json",FEED+name+".json"};"""
 UPDATE_FEEDS_NEW = """        // 本分支用自己的频道文件（ba002-stable.json / ba002-preview.json），
         // 与上游的 stable.json 分开，互不覆盖。
         String name="ba002-"+channel+".json";
         return new String[]{MIRROR+name,FEED+name};"""
 
 UPDATE_DOWNLOAD_OLD = """        String file="MarcoTV-"+version+(BuildEdition.RESTRICTED?"-Restricted":"")+".apk";
-        return new String[]{MIRROR+file,"https://github.com/Pilipala9919/MarcoTV/releases/download/v"+version+"/"+file};"""
+        return new String[]{MIRROR+"tv-ota/"+file,"https://github.com/Pilipala9919/MarcoTV/releases/download/v"+version+"/"+file};"""
 UPDATE_DOWNLOAD_NEW = """        String file="MarcoTV-"+version+"-BA002.apk";
         // 顺序有意为之：前两个在实测网络下可达，GitHub Release 作为最后兜底。
         return new String[]{
